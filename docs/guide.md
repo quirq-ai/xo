@@ -276,6 +276,10 @@ xo sync project:headscale                        # git pull --rebase, then push
     "could not share" answer. After a reject the sender can share again. A share that works
     does tell you the username exists.
   - Only GitHub projects can be shared, since nobody else could install a local one.
+  - After a share works, xo prints (on stderr, so the JSON on stdout is unchanged) a short message
+    to send the other person: the line that installs xo, a link to the quickstart, and the
+    `xo login`, `xo list shared`, `xo accept ID` and `xo install` commands that take the invite.
+    xo sends it nowhere itself.
   - `xo list shared` shows each sender's username now. An invite sent again gets a new id, so
     `xo accept` never takes something other than what you saw.
 - `xo claude-code`, `xo codex` and the other old create commands are gone; each says to use
