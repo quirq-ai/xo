@@ -312,6 +312,8 @@ To turn it off, delete the variable and redeploy: the button goes away and the r
 | Big bodies | over 32KB refused (413) |
 | Requests per address | the Firewall rule in step 3, once published |
 | Requests to XO per instance | `XO_CORE_PER_SECOND` (default 10 a second), then 503 |
+| Cloud spaces per account | `XO_MAX_CLOUD_SPACES` (default 3) creates through this server, counted in the account's own xo data, then 403 (server.md, "A cap on cloud spaces per account") |
+| **Not capped here** | creates a user sends to XO's platform directly with their key: only XO's own limits bound those |
 | **Not protected** | a flood from many addresses spread over many instances; only Clerk's and XO's own limits stop it |
 | **Changed for XO** | every xo user now reaches XO's platform from Vercel's addresses, not their own, so a per-address limit on XO's side would count all of them together |
 | **Not rate limited** | `/login` and `/login/browser` until step 5 of section 6 adds `/login` to the rule in step 3 (the server caps swaps at 2 a second per instance), `/config` (the services list `xo login` reads; static, never a Clerk call; do not add it to the rule in step 3, for the same reason as `/status`), `/` (the status page), `/status` and `/healthz`: public, one function invocation each, never a Clerk call. An open status page tab polls `/status` every 5 seconds while it is visible (about 17,000 invocations a day per tab left open) and stops while hidden. To cap them too, add a second rule of its own (Request Path **starts with** `/status`, 60 requests per 60 seconds per IP, so `/status/` is capped too); the page stays well under that. Do not add `/status` to the rule in step 3: it would share one per-address budget with `/me`, and an open status tab could then make the test script's Firewall check fail. |
@@ -354,12 +356,42 @@ Do not switch to production credentials until all of these hold:
    the Backend API limit of that Clerk instance, which this server and XO's platform share, and pay
    for key checks past 100,000 a month. TODO(suraj): choose one.
 
+3. **A cap on cloud spaces per account.** `XO_MAX_CLOUD_SPACES` (default 3) bounds the creates
+   sent through this server. Set it to the number you accept per account before sign-up opens.
+   It cannot bound a user who calls XO's platform directly with the same key: ask XO whether its
+   production platform limits spaces per account.
+
 Then replace `CLERK_SECRET_KEY` with the production key (`sk_live_...`), redeploy, and run the test
 script with a real XO key. That moves the server to another Clerk instance, so first make sure
 XO's platform at `XO_CORE_API_URL` checks keys with the production instance (set
 `XO_CORE_API_URL` to one that does if dev.xo.builders does not), and with browser login on, follow
 the note at the start of section 6. A user then needs only the `xo` command:
 `https://xo.quirq.dev` is its default server.
+
+## A development server next to production
+
+To keep a server on the development Clerk instance once `xo.quirq.dev` is on production, deploy the
+same repo a second time:
+
+1. **Add New → Project**, import `quirq-ai/xo` again, name it `xo-dev`, Python preset, as in
+   section 1. Production Branch `main`, so it deploys with every merge, like `xo`.
+2. **Settings → Domains**: `xo-dev.quirq.dev`, as in section 2.
+3. **Environment Variables**, Production: the development values `xo.quirq.dev` had before the
+   switch: `CLERK_SECRET_KEY` (`sk_test_...`), `XO_CORE_API_URL` (development XO, if not the
+   default), and for browser login `XO_OAUTH_CLIENT_ID` and `XO_CLERK_FRONTEND_URL` of the
+   development instance's `xo CLI` application. For the hub: `XO_HUB_URL` = `https://hub.quirq.dev`
+   and `XO_HUB_KEY` = a **new** random value of 32 characters or more, which the hub takes in
+   `SPACEHUB_XO_EXTRA_KEYS` (space-hub README), so this server can be shut out alone. Leave
+   `XO_HUB_LOGIN_REDIRECT` unset: the hub's "Sign in with xo" stays with `xo.quirq.dev`.
+4. **Firewall**: the same `xo per-IP limit` rule as section 3 (and the `/login` condition of
+   section 6). Firewall rules belong to a project, so this one needs its own.
+5. Test it as in section 5 with a development key, pointing the script at this server
+   (`XO_URL=https://xo-dev.quirq.dev`). People test against it with
+   `xo login --url https://xo-dev.quirq.dev`.
+
+The two servers share the hub but never a record: Clerk user ids are unique across instances. A
+person who connects the same GitHub account on both instances signs in as the same hub builder,
+since a builder is a GitHub account.
 
 ## Rotating the Secret Key
 

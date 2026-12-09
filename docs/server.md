@@ -76,6 +76,18 @@ overrides it; `https://app.xo.builders/api/core/v1` keeps the old one.
 - **What it costs.** The keys and provider tokens in a create now pass through this server's
   memory. Every user reaches XO from the server's addresses, not their own. XO's failures do not
   count toward **Degraded**, which is about Clerk.
+- **A cap on cloud spaces per account.** A create (`POST /api/core/v1/{create}`, and
+  `POST /me/spaces`) has its key checked with Clerk, then counts one toward the account's
+  `XO_MAX_CLOUD_SPACES` (default 3) in its own xo data (`cloud_spaces_made`, in the hub when the
+  hub is on, else in Clerk's private metadata), before XO is asked. Past the cap the server answers
+  403 and asks XO nothing. A refusal from XO (4xx) gives the count back; a 5xx, timeout or no answer
+  does not, since XO may have made the space. Spaces are never deleted through xo, so the cap is
+  for the account's lifetime; to allow one account more, an admin key can lower
+  `cloud_spaces_made` through `/user-metadata` when it is in `XO_EDITABLE_PRIVATE_KEYS` and the hub
+  is off; with the hub on, raise `XO_MAX_CLOUD_SPACES` for everyone. In the hub the count is compare-and-swap, so
+  racing creates are counted exactly; in Clerk two creates on two instances at once can both pass.
+  **It caps only creates sent here.** XO's platform takes the same key directly, so a user who
+  calls it without xo is bounded only by XO's own limits.
 - **A budget for XO.** All requests passed on share `XO_CORE_PER_SECOND` (default 10 a second per
   process); past it the server answers 503 "The server is busy; try again shortly" without passing
   anything on. Made-up keys step around the per-key limit, so this is what bounds them per instance.
@@ -207,6 +219,7 @@ Environment only, so the secret never lands in shell history or the process list
 | `XO_CLERK_PER_SECOND` | no | calls to Clerk per second for the whole process; default 20 |
 | `XO_CORE_PER_SECOND` | no | requests passed on to XO per second for the whole process; default 10 |
 | `XO_SERVE_MAX_CONNECTIONS` | no | connections served at once; default 64, then 503 |
+| `XO_MAX_CLOUD_SPACES` | no | cloud spaces one account may create through this server, both create routes together; default 3, then 403. XO's platform, reached directly, is not bound by it |
 | `CLERK_API_URL` | no | default `https://api.clerk.com`; tests point it at a fake |
 | `XO_CORE_API_URL` | no | where `/api/core/v1` goes; default the `xo` address in `src/xo/services.json` (`https://dev.xo.builders`) plus `/api/core/v1`; https only. `/config` reports it as `xo.url` |
 | `XO_OAUTH_CLIENT_ID` | for browser login | the client id of the Clerk OAuth application `xo login` signs in with (public, not a secret) |
@@ -396,7 +409,7 @@ spaces: [{"name": "dev", "kind": "claude-code", "id": "<XO space id>", "rev": 2,
   else.
 - **`POST /me/spaces`** first checks everything recording will need: the name, that the user has
   no space by that name (ignoring case) and fewer than 10, that `spaces` is readable, and that the
-  new entry fits in 6KB. Only then does it pass the create's own body to XO's core API with the
+  new entry fits in 6KB. Then it counts the space toward the account's cap (above). Only then does it pass the create's own body to XO's core API with the
   caller's key (`POST /api/core/v1/{kind}`, as `/api/core` does). An XO refusal is passed back and
   nothing is recorded. Once XO answers with the new space's id, the server records `{"name",
   "kind", "id", "rev": 1, "projects": []}`. If recording then fails, the answer says XO created the
@@ -515,7 +528,8 @@ spaces: [{"name": "dev", "kind": "claude-code", "id": "<XO space id>", "rev": 2,
   server answers 503 without calling. Clerk allows 1000 Backend API calls per 10 seconds for the
   whole instance, shared with XO's core API, and each verification past 100,000 a month is billed,
   so this cap is what keeps made-up keys sent to `/me` from spending either. It does not cover
-  `/api/core`: a request passed on makes no call to this server's Clerk, and goes to XO's platform
+  `/api/core` reads: a read passed on makes no call to this server's Clerk (a create does, for the
+  cap above), and goes to XO's platform
   (`XO_CORE_API_URL`, dev.xo.builders by default), where XO checks the key itself, with the same
   Clerk instance as this server. Made-up keys sent there spend that instance outside this cap, from
   the day the forwarding is deployed. What bounds them is `XO_CORE_PER_SECOND` per instance and the Firewall rule per

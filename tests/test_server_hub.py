@@ -472,3 +472,20 @@ def test_hub_sign_in_needs_no_username_that_could_name_a_builder(hub_login):
 def test_hub_sign_in_with_the_hub_down_is_a_502(hub_login):
     status, out = _hub_signin(_app(_github(_Users({"user_alice": ("alice", {})}), "user_alice", "alice"), FakeHub(down=True)))
     assert status == 502 and out["error"] == "The hub did not answer"
+
+
+def test_the_cloud_space_count_lives_in_the_hub_and_a_racing_create_is_counted(hub_env, monkeypatch):
+    monkeypatch.setenv("XO_MAX_CLOUD_SPACES", "2")
+
+    def other_create(hub, subject):  # another instance counts a create between our read and our write
+        version, doc = hub.records[subject]
+        hub.records[subject] = (version + 1, {**doc, server.MADE_KEY: doc.get(server.MADE_KEY, 0) + 1})
+
+    users, hub = _alice(), FakeHub()
+    app = _app(users, hub)
+    assert _as(app, USER_KEY, "/api/core/v1/codex", {})[0] == 201
+    hub.race = other_create
+    assert _as(app, USER_KEY, "/api/core/v1/codex", {})[0] == 403  # the race took the last one
+    assert hub.records["user_alice"][1][server.MADE_KEY] == 2
+    assert app.core.calls == [("POST", "/codex", USER_KEY, {})]
+    assert users.patches == []  # never in Clerk

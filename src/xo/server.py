@@ -79,6 +79,9 @@ Configuration (environment only, so the secret never lands in shell history or t
     XO_CLERK_PER_SECOND       calls to Clerk per second for the whole process (default 20)
     XO_CORE_PER_SECOND        requests passed on to XO per second for the whole process (default 10)
     XO_SERVE_MAX_CONNECTIONS  connections served at once (default 64)
+    XO_MAX_CLOUD_SPACES       cloud spaces one account may create through this server, by either
+                              create route (default 3). It caps only creates sent here: XO's
+                              platform takes the same key directly, so its own limits still matter
     CLERK_API_URL             default https://api.clerk.com (tests point it at a fake)
     XO_CORE_API_URL           where /api/core/v1 goes; default the xo address in the
                               services list (https://dev.xo.builders) plus /api/core/v1
@@ -140,7 +143,12 @@ HUB_TIMEOUT = 10.0
 HUB_API = "/-/api/xo/v1"
 MAX_HUB_ANSWER = 1024 * 1024
 # The private metadata keys that are xo's own: with the hub on, these live there instead.
-XO_KEYS = ("projects", "spaces", "shared")
+# The cloud spaces an account has made through this server, counted in its own xo data. A create
+# takes one before XO is asked, and gives it back only when XO refuses (4xx). Spaces are never
+# deleted through xo, so this is a lifetime cap; an admin may lower the count through
+# /user-metadata to allow more.
+MADE_KEY = "cloud_spaces_made"
+XO_KEYS = ("projects", "spaces", "shared", MADE_KEY)
 CLERK_URL_ENV = "CLERK_API_URL"
 DEFAULT_CLERK_URL = "https://api.clerk.com"
 CLERK_TIMEOUT = 10.0
@@ -289,6 +297,8 @@ class Config:
         self.clerk_per_second = _int_env("XO_CLERK_PER_SECOND", 20)
         self.core_per_second = _int_env("XO_CORE_PER_SECOND", 10)
         self.max_connections = _int_env("XO_SERVE_MAX_CONNECTIONS", 64)
+        # TODO(suraj): 3 cloud spaces per account is a guess at a safe default for open sign-up.
+        self.max_cloud_spaces = _int_env("XO_MAX_CLOUD_SPACES", 3)
         self.oauth_client_id, self.frontend_url = _browser_login()
         hub_url = os.environ.get(HUB_URL_ENV, "").strip()
         self.hub_key = os.environ.get(HUB_KEY_ENV, "").strip() or None
@@ -1358,8 +1368,51 @@ class App:
         that looks like an API key, within its rate limit. XO checks the key itself."""
         if not _passes_on(method, path):
             raise _Reply(404, "Not found")
-        token = self._token(headers, "core")
-        raise _Forwarded(*self.core.forward(method, path, token, body if method != "GET" else None))
+        if method != "POST":
+            token = self._token(headers, "core")
+            raise _Forwarded(*self.core.forward(method, path, token, None))
+        # A create: it counts toward the account's cap, so the key is checked with Clerk first.
+        key, token, who = self._caller(headers, "core", CORE_PREFIX + path)
+        self._take_cloud_space(key["subject"], who)
+        status, answer = self.core.forward(method, path, token, body)
+        if 400 <= status < 500:
+            self._give_back_cloud_space(key["subject"], who)
+        raise _Forwarded(status, answer)
+
+    def _take_cloud_space(self, subject: str, who: dict) -> None:
+        """Count one more cloud space made by this account, or refuse (403) once it has made
+        XO_MAX_CLOUD_SPACES. Done before XO is asked, so a create that times out still counts."""
+        cap = self.cfg.max_cloud_spaces
+        target: list[int] = []
+
+        def step(private: dict, wrote: bool) -> tuple[str, dict]:
+            made = private.get(MADE_KEY, 0)
+            if not isinstance(made, int) or isinstance(made, bool) or made < 0:
+                raise self._refuse(who, 409, f"Your xo data `{MADE_KEY}` is not a count; nothing was created")
+            if wrote and target and made >= target[0]:
+                return "done", {MADE_KEY: made}
+            if made >= cap:
+                raise self._refuse(who, 403, f"This account has made {made} cloud spaces through xo, the most one "
+                                             f"account may ({cap}); nothing was created. Ask the xo team for more")
+            target[:] = [made + 1]
+            return "write", {MADE_KEY: made + 1}
+
+        self._change_keys(subject, who, step, "cloud spaces",
+                          "Your cloud space count changed while this ran; try again")
+
+    def _give_back_cloud_space(self, subject: str, who: dict) -> None:
+        """XO refused the create, so it made nothing: give the count back. Best effort: if this
+        fails, the account has one fewer space left, never one more."""
+        def step(private: dict, wrote: bool) -> tuple[str, dict]:
+            made = private.get(MADE_KEY, 0)
+            if wrote or not isinstance(made, int) or isinstance(made, bool) or made <= 0:
+                return "done", {MADE_KEY: made}
+            return "write", {MADE_KEY: made - 1}
+
+        try:
+            self._change_keys(subject, {**who, "givenBack": True}, step, "cloud spaces", "busy")
+        except _Reply:
+            pass
 
     def _me(self, key: dict) -> dict:
         subject = key["subject"]
@@ -1818,8 +1871,11 @@ class App:
             raise self._refuse(who, 422, f"Recording it would take your private metadata past "
                                          f"{PRIVATE_BUDGET // 1024}KB (Clerk keeps 8KB, and XO needs the rest); "
                                          "nothing was created" + _invites_note(private))
+        self._take_cloud_space(key["subject"], who)
         status, answer = self.core.forward("POST", f"/{kind}", token, json.dumps(create).encode())
         if not 200 <= status < 300:
+            if 400 <= status < 500:
+                self._give_back_cloud_space(key["subject"], who)
             self.audit(**who, outcome=status, xo=status)
             raise _Forwarded(status, answer)
         made = answer.get("data") if isinstance(answer.get("data"), dict) else {}
