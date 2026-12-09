@@ -15,6 +15,10 @@ license-files = ["LICENSE"]
 # Standard library only: nothing to pin, nothing to audit beyond this repo.
 dependencies = []
 
+[project.urls]
+Source = "https://github.com/quirq-ai/xo"
+Documentation = "https://github.com/quirq-ai/xo/blob/main/docs/guide.md"
+
 [project.optional-dependencies]
 test = ["pytest==9.1.1"]
 
