@@ -27,5 +27,9 @@ Read `README.md` first.
   schemas. Change it with the xo-swarm commit it follows in the PR. Operations marked
   `x-xo-server` are this repo's own server (`xo serve`) and change with `src/xo/server.py`. Test
   fixtures that are not copies say "SYNTHETIC".
+- Releases: pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`, which publishes
+  `quirq-xo` to PyPI by trusted publishing (no token; environment `pypi`). The tag must equal
+  `v` + `__version__` in `src/xo/__init__.py` and point at a commit on main, so bump
+  `__version__` in a PR first. PyPI never takes the same version twice.
 - Mark a decision you cannot make with a one-line `TODO(suraj):`.
 - This repo is public: no secrets, tokens or internal hostnames.
