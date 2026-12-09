@@ -80,12 +80,19 @@ overrides it; `https://app.xo.builders/api/core/v1` keeps the old one.
   `POST /me/spaces`) has its key checked with Clerk, then counts one toward the account's
   `XO_MAX_CLOUD_SPACES` (default 3) in its own xo data (`cloud_spaces_made`, in the hub when the
   hub is on, else in Clerk's private metadata), before XO is asked. Past the cap the server answers
-  403 and asks XO nothing. A refusal from XO (4xx) gives the count back; a 5xx, timeout or no answer
-  does not, since XO may have made the space. Spaces are never deleted through xo, so the cap is
+  403 and asks XO nothing. The count comes back when XO refuses (4xx) or never got the request
+  (the server's own `XO_CORE_PER_SECOND` budget, or no connection); a 5xx, or no answer once the
+  request was sent, keeps it, since XO may have made the space. So does a count written whose
+  answer was lost: a slot can be lost, never gained. Spaces are never deleted through xo, so the cap is
   for the account's lifetime; to allow one account more, an admin key can lower
   `cloud_spaces_made` through `/user-metadata` when it is in `XO_EDITABLE_PRIVATE_KEYS` and the hub
   is off; with the hub on, raise `XO_MAX_CLOUD_SPACES` for everyone. In the hub the count is compare-and-swap, so
-  racing creates are counted exactly; in Clerk two creates on two instances at once can both pass.
+  racing creates are counted exactly. Clerk has none: creates sent at once to several instances can
+  all read the same count and all pass, so with the hub off the cap is not a hard limit; keep the
+  hub on for open sign-up. A count kept in Clerk is not copied when the hub is turned on for a
+  user who already has a hub record.
+  Creates now need Clerk and, with the hub on, the hub: an outage of either stops them, and a user
+  whose xo data is already near 6KB gets a 422.
   **It caps only creates sent here.** XO's platform takes the same key directly, so a user who
   calls it without xo is bounded only by XO's own limits.
 - **A budget for XO.** All requests passed on share `XO_CORE_PER_SECOND` (default 10 a second per
@@ -225,7 +232,7 @@ Environment only, so the secret never lands in shell history or the process list
 | `XO_OAUTH_CLIENT_ID` | for browser login | the client id of the Clerk OAuth application `xo login` signs in with (public, not a secret) |
 | `XO_CLERK_FRONTEND_URL` | for browser login | that Clerk instance's Frontend API URL, https only. Browser login is on only when both are set; a missing or bad one turns it off with a line on stderr, never the server |
 | `XO_HUB_URL` | for the hub | the quirq hub, `https://hub.quirq.dev`, https only. With `XO_HUB_KEY`, xo's data lives there; see "The hub" below. One without the other stops the server |
-| `XO_HUB_KEY` | for the hub | the hub's `SPACEHUB_XO_KEY`; never printed or logged |
+| `XO_HUB_KEY` | for the hub | the hub's `SPACEHUB_XO_KEY`, or for a second server (such as xo-dev) its own key in the hub's `SPACEHUB_XO_EXTRA_KEYS`; never printed or logged |
 | `XO_HUB_LOGIN_REDIRECT` | for hub sign-in | `https://hub.quirq.dev/-/login/xo/callback` (`XO_HUB_URL` plus `/-/login/xo/callback`, nothing else), set once it is a redirect URL of the Clerk OAuth application. Needs browser login and the hub on; a missing setting or a bad value turns hub sign-in off with a line on stderr, never the server |
 | `XO_GITHUB_CONNECT_URL` | no | the page where a user connects GitHub to their XO account (https), linked from the 409 of `/me/hub` and hub sign-in. Unset: Clerk's account page beside `XO_CLERK_FRONTEND_URL` (`https://clerk.<domain>` gives `https://accounts.<domain>/user`); a bad value is left out with a line on stderr |
 

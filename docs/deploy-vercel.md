@@ -390,8 +390,11 @@ same repo a second time:
    `xo login --url https://xo-dev.quirq.dev`.
 
 The two servers share the hub but never a record: Clerk user ids are unique across instances. A
-person who connects the same GitHub account on both instances signs in as the same hub builder,
-since a builder is a GitHub account.
+builder is a GitHub account, though, and the hub links each GitHub account to one xo user, the
+last one to sign in with it: a person who connects the same GitHub account on both instances moves
+that link (and the builder's display name) each time they switch, and a development username can
+take a second name on the hub for good. xo-dev's `XO_HUB_KEY` can act as any builder on the hub,
+production's included: protect it like the production one.
 
 ## Rotating the Secret Key
 

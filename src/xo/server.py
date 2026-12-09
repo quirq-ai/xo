@@ -803,6 +803,11 @@ def _primary_email(u: dict) -> str | None:
     return None
 
 
+class _NotSent(dict):
+    """An answer the server made up without sending anything to XO (its own budget, or no
+    connection): a create counted toward the cap gives the count back on one of these."""
+
+
 class Core:
     """The other network door: XO's core API, for the routes the server passes on."""
 
@@ -817,7 +822,7 @@ class Core:
         the connection then. http.client never follows a redirect, so the key goes nowhere else."""
         maybe = "; it may have been received, so check before you retry" if method != "GET" else ""
         if not self._budget.take():
-            return 503, {"success": False, "error": "The server is busy; try again shortly"}
+            return 503, _NotSent({"success": False, "error": "The server is busy; try again shortly"})
         headers = {"Accept": "application/json", "User-Agent": f"xo-server/{__version__}",
                    "Authorization": f"Bearer {token}"}
         if body is not None:
@@ -842,15 +847,20 @@ class Core:
         timer.daemon = True
         timer.start()
         resp = None
+        sent = False
         try:
             conn.connect()
             opened.append(conn.sock)
             if late.is_set():  # the timer fired while connecting, before there was a socket to cut
                 raise TimeoutError
+            sent = True  # from here on, XO may have received the request
             conn.request(method, parts.path + path, body=body, headers=headers)
             resp = conn.getresponse()
             status, raw = resp.status, resp.read(MAX_CORE_ANSWER + 1)
         except (TimeoutError, OSError, http.client.HTTPException, ValueError):
+            if not sent:  # no connection: nothing reached XO
+                return (504 if late.is_set() else 502), _NotSent(
+                    {"success": False, "error": f"{xo} did not answer" + (" in time" if late.is_set() else "")})
             if late.is_set():
                 return 504, {"success": False, "error": f"{xo} did not answer in time" + maybe}
             return 502, {"success": False, "error": f"{xo} did not answer" + maybe}
@@ -1375,13 +1385,13 @@ class App:
         key, token, who = self._caller(headers, "core", CORE_PREFIX + path)
         self._take_cloud_space(key["subject"], who)
         status, answer = self.core.forward(method, path, token, body)
-        if 400 <= status < 500:
+        if 400 <= status < 500 or isinstance(answer, _NotSent):
             self._give_back_cloud_space(key["subject"], who)
         raise _Forwarded(status, answer)
 
     def _take_cloud_space(self, subject: str, who: dict) -> None:
         """Count one more cloud space made by this account, or refuse (403) once it has made
-        XO_MAX_CLOUD_SPACES. Done before XO is asked, so a create that times out still counts."""
+        XO_MAX_CLOUD_SPACES. Done before XO is asked, so a create XO may have received still counts."""
         cap = self.cfg.max_cloud_spaces
         target: list[int] = []
 
@@ -1401,7 +1411,7 @@ class App:
                           "Your cloud space count changed while this ran; try again")
 
     def _give_back_cloud_space(self, subject: str, who: dict) -> None:
-        """XO refused the create, so it made nothing: give the count back. Best effort: if this
+        """XO refused the create, or never got it, so it made nothing: give the count back. Best effort: if this
         fails, the account has one fewer space left, never one more."""
         def step(private: dict, wrote: bool) -> tuple[str, dict]:
             made = private.get(MADE_KEY, 0)
@@ -1566,7 +1576,9 @@ class App:
         others = {k: v for k, v in first.items() if k not in value} != \
             {k: v for k, v in private.items() if k not in value}
         extra = {"othersChanged": True} if others else {}
-        counts = [len(v) for v in value.values() if isinstance(v, list)]
+        # a list's length, or a count itself (cloud_spaces_made): never names or values
+        counts = [len(v) if isinstance(v, list) else v for v in value.values()
+                  if isinstance(v, list) or (isinstance(v, int) and not isinstance(v, bool))]
         self.audit(**who, outcome=200, count=counts[0] if len(counts) == 1 else counts, **extra)  # never names or values
         return value
 
@@ -1874,7 +1886,7 @@ class App:
         self._take_cloud_space(key["subject"], who)
         status, answer = self.core.forward("POST", f"/{kind}", token, json.dumps(create).encode())
         if not 200 <= status < 300:
-            if 400 <= status < 500:
+            if 400 <= status < 500 or isinstance(answer, _NotSent):
                 self._give_back_cloud_space(key["subject"], who)
             self.audit(**who, outcome=status, xo=status)
             raise _Forwarded(status, answer)

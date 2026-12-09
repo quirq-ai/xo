@@ -1115,8 +1115,9 @@ def test_forwards_have_a_budget_for_the_whole_process(clerk, monkeypatch):
 def test_xo_unreachable_or_slow(xo_server, clerk, monkeypatch):
     core = xo_server.app.cfg.core_url
     monkeypatch.setattr(xo_server.app.cfg, "core_url", "http://127.0.0.1:9")
+    # no connection at all: nothing reached XO, so it does not say it may have been received
     assert call(xo_server, "POST", "/api/core/v1/codex", USER_KEY, {}) == (502, {
-        "success": False, "error": "XO (127.0.0.1) did not answer; it may have been received, so check before you retry"})
+        "success": False, "error": "XO (127.0.0.1) did not answer"})
     assert call(xo_server, "GET", "/api/core/v1/spaces/s1", USER_KEY) == (502, {
         "success": False, "error": "XO (127.0.0.1) did not answer"})
     monkeypatch.setattr(xo_server.app.cfg, "core_url", core)
@@ -1794,6 +1795,32 @@ def test_only_a_refusal_from_xo_gives_the_count_back(clerk, status, kept):
     store = _Store({})
     _post(_app(store, _Core(status, {"success": False})), "/api/core/v1/codex", {})
     assert store.stored["private_metadata"][server.MADE_KEY] == kept
+
+
+def test_a_create_that_never_reached_xo_gives_the_count_back(clerk, monkeypatch):
+    monkeypatch.setenv("XO_CORE_PER_SECOND", "1")
+    monkeypatch.setenv("XO_MAX_CLOUD_SPACES", "1")
+    store = _Store({})
+    cfg = server.Config()
+    app = server.App(cfg, clerk=store, core=server.Core(cfg, clock=lambda: 0.0), audit=lambda line: None)
+    assert app.handle("GET", "/api/core/v1/spaces/s1", {"authorization": f"Bearer {USER_KEY}"}, None)[0] == 200
+    # this second's budget is spent: the server answers 503 without asking XO, and the slot comes back
+    assert _post(app, "/api/core/v1/codex", {})[0] == 503
+    assert _post(app, "/me/spaces", {"kind": "codex", "name": "a"})[0] == 503
+    assert store.stored["private_metadata"][server.MADE_KEY] == 0
+    assert len(clerk.core) == 1  # only the read reached XO
+    # no connection at all: nothing sent, slot back too
+    monkeypatch.setattr(app.cfg, "core_url", "http://127.0.0.1:9")
+    app.core = server.Core(app.cfg)
+    assert _post(app, "/api/core/v1/codex", {})[0] == 502
+    assert store.stored["private_metadata"][server.MADE_KEY] == 0
+    # XO stalling past the deadline after the request was sent: the slot stays taken
+    monkeypatch.setattr(app.cfg, "core_url", os.environ["XO_CORE_API_URL"])
+    app.core = server.Core(app.cfg)
+    monkeypatch.setattr(server, "CORE_TIMEOUT", 0.2)
+    clerk.core_stall = 0.5
+    assert _post(app, "/api/core/v1/codex", {})[0] == 504
+    assert store.stored["private_metadata"][server.MADE_KEY] == 1
 
 
 @pytest.mark.parametrize("made", ["3", -1, 1.5, True, None, [1]])
