@@ -22,7 +22,8 @@ xo share space:dev bob                    # invite the XO user bob to dev and it
 ```
 
 bob sees the invite with `xo list shared`, takes it with `xo accept ID`, and `xo install space:dev`
-clones its GitHub projects into `./dev`. An invite carries the space's name and its GitHub
+clones its GitHub projects into `./dev`. `xo share` prints a short message to send bob with
+those steps and the line that installs xo. An invite carries the space's name and its GitHub
 projects; the folder's own branches on the hub and any project with no GitHub repository stay
 yours.
 

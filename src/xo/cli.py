@@ -70,7 +70,8 @@
     xo spaces                               the spaces linked to your account (xo list spaces); with
                                             --space-id ID, XO's connection URLs for that space.
     xo share space:S|project:P USERNAME     invite that user to a copy of the space (its name and
-                                            projects) or the project.
+                                            projects) or the project, and print a note to send them:
+                                            how to install xo and take the invite.
     xo accept ID [--as NAME] [--yes]        show invite ID (from xo list shared), ask, then add a
                                             shared space as a space of your own.
     xo accept ID --space S [--ref R]        the same for a shared project: into your space S, at
@@ -1248,8 +1249,42 @@ def _share(args: argparse.Namespace) -> int:
         if not names.is_github(name):
             raise XoError("only a GitHub project can be shared: nobody else could install a local one")
     data = _post_server(client, "/me/share", {"item": f"{kind}:{name}", "to": args.username})
-    print(client.scrub(_json(_answer(data, "shared", "the invite"))))
+    shared = _answer(data, "shared", "the invite")
+    print(client.scrub(_json(shared)))
+    # The server answers with the name as stored (its casing); take it only when it is the same
+    # item, so nothing the server says can add lines to a message the sender is told to forward.
+    said = shared.get("item") if isinstance(shared, dict) else None
+    s_kind, _, s_name = said.partition(":") if isinstance(said, str) else ("", "", "")
+    valid = names.space_ok(s_name) if kind == "space" else names.project_ok(s_name)
+    shown = s_name if s_kind == kind and valid and s_name.casefold() == name.casefold() else name
+    for line in _invite_note(kind, shown, args.username):
+        print(client.scrub("".join(c for c in line if c.isprintable())), file=sys.stderr)
     return 0
+
+
+# What `xo share` tells you to send the person you invited, who may not have xo yet.
+INSTALL_LINE = "pipx install git+https://github.com/quirq-ai/xo"
+QUICKSTART_URL = "https://github.com/quirq-ai/xo/blob/main/docs/quickstart.md"
+
+
+def _invite_note(kind: str, name: str, to: str) -> list[str]:
+    """The lines `xo share` prints on stderr after an invite: a message to forward to its recipient,
+    with xo's install line, the quickstart link and the commands that take the invite."""
+    take = (["xo accept ID  # or --as NEW_NAME if you already have a space called " + name,
+             f"xo install space:{name}  # its GitHub projects, in ./{name} (or the NEW_NAME you gave)"]
+            if kind == "space" else
+            ["xo connect SPACE  # only if you have no space yet: makes an empty one called SPACE",
+             "xo accept ID --space SPACE  # into that space", "xo install space:SPACE"])
+    return [
+        f"xo: invited {to}. The invite waits in their xo list shared; send them this, so they can take it:",
+        "",
+        f"  I shared my xo {kind} {name} with you. To get it (Python 3.11 or newer and pipx):",
+        f"    {INSTALL_LINE}",
+        f"    (or follow {QUICKSTART_URL})",
+        "    xo login",
+        "    xo list shared  # shows the invite's ID",
+        *(f"    {line}" for line in take),
+    ]
 
 
 def _sender_note(invite: dict) -> str:
