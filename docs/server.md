@@ -94,7 +94,9 @@ overrides it; `https://app.xo.builders/api/core/v1` keeps the old one.
   Creates now need Clerk and, with the hub on, the hub: an outage of either stops them, and a user
   whose xo data is already near 6KB gets a 422.
   **It caps only creates sent here.** XO's platform takes the same key directly, so a user who
-  calls it without xo is bounded only by XO's own limits.
+  calls it without xo is bounded only by XO's own limits. It is per Clerk account, not per person:
+  with open sign-up a person can make more accounts, so Clerk's sign-up protections (email
+  verification, bot protection) are the real bound. It trusts XO's 4xx to mean nothing was made.
 - **A budget for XO.** All requests passed on share `XO_CORE_PER_SECOND` (default 10 a second per
   process); past it the server answers 503 "The server is busy; try again shortly" without passing
   anything on. Made-up keys step around the per-key limit, so this is what bounds them per instance.
