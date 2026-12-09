@@ -1251,9 +1251,14 @@ def _share(args: argparse.Namespace) -> int:
     data = _post_server(client, "/me/share", {"item": f"{kind}:{name}", "to": args.username})
     shared = _answer(data, "shared", "the invite")
     print(client.scrub(_json(shared)))
-    item = shared.get("item") if isinstance(shared, dict) and isinstance(shared.get("item"), str) else f"{kind}:{name}"
-    for line in _invite_note(item, args.username).split("\n"):
-        print(client.scrub(spec.clean(line)), file=sys.stderr)
+    # The server answers with the name as stored (its casing); take it only when it is the same
+    # item, so nothing the server says can add lines to a message the sender is told to forward.
+    said = shared.get("item") if isinstance(shared, dict) else None
+    s_kind, _, s_name = said.partition(":") if isinstance(said, str) else ("", "", "")
+    valid = names.space_ok(s_name) if kind == "space" else names.project_ok(s_name)
+    shown = s_name if s_kind == kind and valid and s_name.casefold() == name.casefold() else name
+    for line in _invite_note(kind, shown, args.username):
+        print(client.scrub("".join(c for c in line if c.isprintable())), file=sys.stderr)
     return 0
 
 
@@ -1262,23 +1267,24 @@ INSTALL_LINE = "pipx install git+https://github.com/quirq-ai/xo"
 QUICKSTART_URL = "https://github.com/quirq-ai/xo/blob/main/docs/quickstart.md"
 
 
-def _invite_note(item: str, to: str) -> str:
+def _invite_note(kind: str, name: str, to: str) -> list[str]:
     """The lines `xo share` prints on stderr after an invite: a message to forward to its recipient,
     with xo's install line, the quickstart link and the commands that take the invite."""
-    kind, _, name = item.partition(":")
-    take = (["xo accept ID", f"xo install space:{name}  # its GitHub projects, in ./{name}"]
+    take = (["xo accept ID  # or --as NEW_NAME if you already have a space called " + name,
+             f"xo install space:{name}  # its GitHub projects, in ./{name} (or the NEW_NAME you gave)"]
             if kind == "space" else
-            ["xo accept ID --space SPACE  # into one of your spaces", "xo install space:SPACE"])
-    return "\n".join([
+            ["xo connect SPACE  # only if you have no space yet: makes an empty one called SPACE",
+             "xo accept ID --space SPACE  # into that space", "xo install space:SPACE"])
+    return [
         f"xo: invited {to}. The invite waits in their xo list shared; send them this, so they can take it:",
         "",
-        f"  I shared my xo {kind} {name} with you. To get it:",
+        f"  I shared my xo {kind} {name} with you. To get it (Python 3.11 or newer and pipx):",
         f"    {INSTALL_LINE}",
         f"    (or follow {QUICKSTART_URL})",
         "    xo login",
         "    xo list shared  # shows the invite's ID",
         *(f"    {line}" for line in take),
-    ])
+    ]
 
 
 def _sender_note(invite: dict) -> str:
