@@ -203,6 +203,7 @@ def clerk(monkeypatch):
     monkeypatch.setenv("XO_ADMIN_KEY_IDS", "ak_admin,ak_listed")
     monkeypatch.setenv("XO_CLERK_PER_SECOND", "1000")  # the budget has its own test
     monkeypatch.setenv("XO_CORE_PER_SECOND", "1000")  # so has this one
+    monkeypatch.setenv("XO_MAX_CLOUD_SPACES", "1000")  # so has the cloud space cap
     yield state
     httpd.shutdown()
 
@@ -1017,7 +1018,10 @@ def test_a_create_is_passed_on_as_sent(xo_server, clerk):
     assert sent["headers"]["Authorization"] == f"Bearer {USER_KEY}"
     assert sent["headers"]["Content-Type"] == "application/json"
     assert json.loads(sent["body"]) == body
-    assert not [c for c in clerk.calls if c["path"].startswith("/v1/")]  # Clerk is not asked
+    # Clerk checks the key and counts the space toward the account's cap, before XO is asked
+    assert [c["method"] + " " + c["path"].split("?")[0] for c in clerk.calls] == \
+        ["POST /v1/api_keys/verify", "GET /v1/users/user_alice", "PATCH /v1/users/user_alice/metadata",
+         "GET /v1/users/user_alice"]
 
 
 def test_only_the_callers_key_and_body_go_on(xo_server, clerk):
@@ -1103,7 +1107,7 @@ def test_forwards_have_a_budget_for_the_whole_process(clerk, monkeypatch):
     monkeypatch.setenv("XO_CORE_PER_SECOND", "2")
     app = server.App(server.Config())
     keys = [f"ak_key_{n}" for n in range(3)]  # different keys: the per-key limit does not apply
-    answers = [app.handle("POST", "/api/core/v1/codex", {"authorization": f"Bearer {k}"}, b"{}")[0] for k in keys]
+    answers = [app.handle("GET", "/api/core/v1/spaces/s1", {"authorization": f"Bearer {k}"}, None)[0] for k in keys]
     assert answers == [200, 200, 503]
     assert len(clerk.core) == 2
 
@@ -1111,8 +1115,9 @@ def test_forwards_have_a_budget_for_the_whole_process(clerk, monkeypatch):
 def test_xo_unreachable_or_slow(xo_server, clerk, monkeypatch):
     core = xo_server.app.cfg.core_url
     monkeypatch.setattr(xo_server.app.cfg, "core_url", "http://127.0.0.1:9")
+    # no connection at all: nothing reached XO, so it does not say it may have been received
     assert call(xo_server, "POST", "/api/core/v1/codex", USER_KEY, {}) == (502, {
-        "success": False, "error": "XO (127.0.0.1) did not answer; it may have been received, so check before you retry"})
+        "success": False, "error": "XO (127.0.0.1) did not answer"})
     assert call(xo_server, "GET", "/api/core/v1/spaces/s1", USER_KEY) == (502, {
         "success": False, "error": "XO (127.0.0.1) did not answer"})
     monkeypatch.setattr(xo_server.app.cfg, "core_url", core)
@@ -1727,9 +1732,10 @@ def test_create_space_creates_through_xo_with_the_callers_key_and_records_it(cle
     assert core.calls == [("POST", "/claude-code", USER_KEY, {"name": "my-cc"})]
     entry = {"name": "dev", "kind": "claude-code", "id": "sp-1", "rev": 1, "projects": []}
     assert out["data"] == {"space": entry, "xo": {"id": "sp-1", "type": "x"}}
-    assert store.patches == [{"privateMetadata": {"spaces": [entry]}}]
-    assert store.stored["private_metadata"] == {"stripeId": "cus_1", "projects": ["a"], "spaces": [entry]}
-    assert [json.loads(line)["outcome"] for line in lines] == [200]
+    assert store.patches == [{"privateMetadata": {server.MADE_KEY: 1}}, {"privateMetadata": {"spaces": [entry]}}]
+    assert store.stored["private_metadata"] == {"stripeId": "cus_1", "projects": ["a"], "spaces": [entry],
+                                                server.MADE_KEY: 1}
+    assert [json.loads(line)["outcome"] for line in lines] == [200, 200]  # the count, then the space
     assert not any("dev" in line or "sp-1" in line for line in lines)
 
 
@@ -1755,7 +1761,93 @@ def test_create_space_passes_xos_refusal_back_and_records_nothing(clerk):
     core = _Core(422, {"success": False, "error": "name taken"})
     assert _post(_app(store, core), "/me/spaces", {"kind": "codex", "name": "dev"}) == \
         (422, {"success": False, "error": "name taken"})
-    assert store.patches == []
+    # XO made nothing, so the count it took is given back
+    assert store.patches == [{"privateMetadata": {server.MADE_KEY: 1}}, {"privateMetadata": {server.MADE_KEY: 0}}]
+
+
+def test_create_space_stops_at_the_cloud_space_cap_before_xo_creates_anything(clerk, monkeypatch):
+    monkeypatch.setenv("XO_MAX_CLOUD_SPACES", "2")
+    store, core = _Store({}), _Core()
+    app = _app(store, core)
+    assert _post(app, "/me/spaces", {"kind": "codex", "name": "a"})[0] == 200
+    assert _post(app, "/me/spaces", {"kind": "codex", "name": "b"})[0] == 200
+    status, out = _post(app, "/me/spaces", {"kind": "codex", "name": "c"})
+    assert status == 403 and "the most one account may (2)" in out["error"] and "nothing was created" in out["error"]
+    assert len(core.calls) == 2 and store.stored["private_metadata"][server.MADE_KEY] == 2
+
+
+def test_the_cap_counts_both_create_routes_together(clerk, monkeypatch):
+    monkeypatch.setenv("XO_MAX_CLOUD_SPACES", "2")
+    store, core = _Store({}), _Core()
+    app = _app(store, core)
+    assert _post(app, "/api/core/v1/codex", {"name": "x"})[0] == 201
+    assert _post(app, "/me/spaces", {"kind": "codex", "name": "a"})[0] == 200
+    assert _post(app, "/api/core/v1/codex", {"name": "y"})[0] == 403
+    assert _post(app, "/me/spaces", {"kind": "codex", "name": "b"})[0] == 403
+    assert len(core.calls) == 2
+    # reading a space is not a create: never counted, never capped, Clerk not asked
+    assert app.handle("GET", "/api/core/v1/spaces/s1", {"authorization": f"Bearer {USER_KEY}"}, None)[0] == 201
+    assert store.stored["private_metadata"][server.MADE_KEY] == 2
+
+
+@pytest.mark.parametrize("status, kept", [(422, 0), (409, 0), (500, 1), (504, 1)])
+def test_only_a_refusal_from_xo_gives_the_count_back(clerk, status, kept):
+    store = _Store({})
+    _post(_app(store, _Core(status, {"success": False})), "/api/core/v1/codex", {})
+    assert store.stored["private_metadata"][server.MADE_KEY] == kept
+
+
+def test_a_create_that_never_reached_xo_gives_the_count_back(clerk, monkeypatch):
+    monkeypatch.setenv("XO_CORE_PER_SECOND", "1")
+    monkeypatch.setenv("XO_MAX_CLOUD_SPACES", "1")
+    store = _Store({})
+    cfg = server.Config()
+    app = server.App(cfg, clerk=store, core=server.Core(cfg, clock=lambda: 0.0), audit=lambda line: None)
+    assert app.handle("GET", "/api/core/v1/spaces/s1", {"authorization": f"Bearer {USER_KEY}"}, None)[0] == 200
+    # this second's budget is spent: the server answers 503 without asking XO, and the slot comes back
+    assert _post(app, "/api/core/v1/codex", {})[0] == 503
+    assert _post(app, "/me/spaces", {"kind": "codex", "name": "a"})[0] == 503
+    assert store.stored["private_metadata"][server.MADE_KEY] == 0
+    assert len(clerk.core) == 1  # only the read reached XO
+    # no connection at all: nothing sent, slot back too
+    monkeypatch.setattr(app.cfg, "core_url", "http://127.0.0.1:9")
+    app.core = server.Core(app.cfg)
+    assert _post(app, "/api/core/v1/codex", {})[0] == 502
+    assert store.stored["private_metadata"][server.MADE_KEY] == 0
+    # XO stalling past the deadline after the request was sent: the slot stays taken
+    monkeypatch.setattr(app.cfg, "core_url", os.environ["XO_CORE_API_URL"])
+    app.core = server.Core(app.cfg)
+    monkeypatch.setattr(server, "CORE_TIMEOUT", 0.2)
+    clerk.core_stall = 0.5
+    assert _post(app, "/api/core/v1/codex", {})[0] == 504
+    assert store.stored["private_metadata"][server.MADE_KEY] == 1
+
+
+@pytest.mark.parametrize("made", ["3", -1, 1.5, True, None, [1]])
+def test_a_count_xo_did_not_write_creates_nothing(clerk, made):
+    store, core = _Store({server.MADE_KEY: made}), _Core()
+    status, out = _post(_app(store, core), "/me/spaces", {"kind": "codex", "name": "a"})
+    assert status == 409 and "is not a count" in out["error"]
+    assert core.calls == [] and store.patches == []
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", "three"])
+def test_the_cloud_space_cap_must_be_one_or_more(clerk, monkeypatch, raw):
+    monkeypatch.setenv("XO_MAX_CLOUD_SPACES", raw)
+    with pytest.raises(server.XoError, match="XO_MAX_CLOUD_SPACES"):
+        server.Config()
+
+
+def test_the_cloud_space_cap_is_three_by_default(clerk, monkeypatch):
+    monkeypatch.delenv("XO_MAX_CLOUD_SPACES")
+    assert server.Config().max_cloud_spaces == 3
+
+
+def _after_the_count(store, fail):
+    """Let the cloud space count be written, then fail every write after it (the recording)."""
+    write = store.update_metadata
+    return lambda user_id, changes: (write(user_id, changes) if server.MADE_KEY in changes["privateMetadata"]
+                                     else fail())
 
 
 def test_create_space_says_how_to_record_a_space_it_could_not_record(clerk):
@@ -1764,7 +1856,7 @@ def test_create_space_says_how_to_record_a_space_it_could_not_record(clerk):
     def busy(*args):
         raise server.ClerkError(429, "too_many_requests", seen=429)
 
-    store.update_metadata = busy
+    store.update_metadata = _after_the_count(store, busy)
     status, out = _post(_app(store), "/me/spaces", {"kind": "codex", "name": "dev"})
     assert status == 429 and "XO created the space (id sp-1)" in out["error"]
     assert "xo connect space:dev --id sp-1" in out["error"]
@@ -1776,7 +1868,7 @@ def test_create_space_gives_no_recovery_hint_that_could_not_work(clerk):
     def full(*args):
         raise server.ClerkError(422, "form_param_value_invalid")
 
-    store.update_metadata = full
+    store.update_metadata = _after_the_count(store, full)
     status, out = _post(_app(store), "/me/spaces", {"kind": "codex", "name": "dev"})
     assert status == 422 and "XO created the space (id sp-1)" in out["error"]
     assert "xo connect" not in out["error"]
@@ -1795,7 +1887,7 @@ def test_create_space_refuses_an_answer_without_a_usable_id(clerk):
     store = _Store({})
     status, _ = _post(_app(store, _Core(201, {"success": True, "data": {"id": "../x"}})), "/me/spaces",
                       {"kind": "codex", "name": "dev"})
-    assert status == 502 and store.patches == []
+    assert status == 502 and store.patches == [{"privateMetadata": {server.MADE_KEY: 1}}]  # XO made something
 
 
 def test_connect_space_without_an_id_makes_an_entry_and_asks_xo_nothing(clerk):
@@ -1924,7 +2016,7 @@ def test_refs_and_ids_that_look_like_credentials_are_refused(clerk):
     assert _post(_app(store, _Core(200, {})), "/me/spaces/connect", {"name": "b", "id": "sk-abc"})[0] == 422
     store2, core = _Store({}), _Core(200, {"success": True, "data": {"id": "ak_" + "b" * 20}})
     assert _post(_app(store2, core), "/me/spaces", {"kind": "codex", "name": "dev"})[0] == 502
-    assert store.patches == [] and store2.patches == []
+    assert store.patches == [] and store2.patches == [{"privateMetadata": {server.MADE_KEY: 1}}]
 
 
 def test_branch_names_that_only_start_like_a_token_are_refs(clerk):
@@ -1968,7 +2060,7 @@ def test_create_space_hints_at_connect_when_clerk_fails_or_cannot_be_reached(cle
     def down(*args):
         raise server.ClerkError(500, "", seen="timeout")
 
-    store.update_metadata = down
+    store.update_metadata = _after_the_count(store, down)
     status, out = _post(_app(store), "/me/spaces", {"kind": "codex", "name": "dev"})
     assert status == 502 and "xo connect space:dev --id sp-1" in out["error"]
 
@@ -2025,7 +2117,7 @@ def test_xo_create_connect_and_list_spaces_end_to_end(xo_server, clerk, alice, m
     assert json.loads(out) == [{"name": "dev", "kind": "claude-code", "id": "space_1", "rev": 2,
                                 "projects": [{"notes": "v1"}]}]
     assert {k: v for k, v in alice["private_metadata"].items() if k != "spaces"} == \
-        {"stripeId": "cus_1", "notes": {"a": [1, 2]}, "flag": True, "projects": ["notes"]}
+        {"stripeId": "cus_1", "notes": {"a": [1, 2]}, "flag": True, "projects": ["notes"], server.MADE_KEY: 1}
 
 
 def _put(app, path, body):
