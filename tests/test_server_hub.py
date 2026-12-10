@@ -648,3 +648,105 @@ def test_the_view_never_shows_the_records_own_keys(hub_env, monkeypatch):
     assert status == 200
     shown = json.dumps(out)
     assert server.CLOUDS_KEY not in shown and server.JOINED_KEY not in shown and "gh_583231" not in shown
+
+
+def _switching(monkeypatch, hub):
+    """One Clerk account on one platform whose GitHub account can be changed, with a clock."""
+    monkeypatch.setenv("XO_MAX_CLOUD_SPACES", "2")
+    users, now = _alice(), [1000.0]
+    app = server.App(server.Config(), clerk=users, core=_Core(), hub=hub, clock=lambda: now[0],
+                     audit=lambda line: None)
+
+    def connect(uid):
+        if uid:
+            _github(users, "user_alice", "alice" + uid, uid=uid)
+        else:
+            users.users["user_alice"]["external_accounts"] = []
+        now[0] += server.RECORD_KEY_SECONDS + 1
+
+    return app, connect
+
+
+def _made(app, tries=4):
+    return sum(_as(app, USER_KEY, "/api/core/v1/codex", {})[0] == 201 for _ in range(tries))
+
+
+def test_switching_github_accounts_never_gives_one_clerk_account_more_spaces(hub_env, monkeypatch):
+    hub = FakeHub()
+    app, connect = _switching(monkeypatch, hub)
+    made = 0
+    for uid in ("111", "222", "333", None):
+        connect(uid)
+        made += _made(app)
+    assert made == 2
+    assert hub.records["user_alice"][1][server.MADE_KEY] == 2
+
+
+def test_disconnecting_and_reconnecting_github_never_gives_more_spaces(hub_env, monkeypatch):
+    hub = FakeHub()
+    app, connect = _switching(monkeypatch, hub)
+    made = 0
+    for uid in ("111", None, "111", None):
+        connect(uid)
+        made += _made(app)
+    assert made == 2
+
+
+def test_a_refused_create_gives_back_to_the_records_it_took_from(hub_env, monkeypatch):
+    """The give-back goes to the records the take counted in, even if GitHub changed meanwhile."""
+    hub = FakeHub()
+    app, connect = _switching(monkeypatch, hub)
+    connect("111")
+    app.core = _Core(status=422, answer={"success": False})
+    real = app.core.forward
+
+    def forward(*args):
+        connect(None)  # GitHub disconnected while XO was asked
+        return real(*args)
+
+    app.core.forward = forward
+    assert _as(app, USER_KEY, "/api/core/v1/codex", {})[0] == 422
+    assert hub.records["user_alice"][1][server.MADE_KEY] == 0
+    assert list(hub.records["gh_111"][1][server.CLOUDS_KEY].values())[0][server.MADE_KEY] == 0
+
+
+def test_a_refusal_in_the_github_record_counts_nothing_in_the_own_one(hub_env, monkeypatch):
+    monkeypatch.setenv("XO_MAX_CLOUD_SPACES", "1")
+    monkeypatch.setenv("XO_CORE_API_URL", PROD_CORE)
+    hub = FakeHub()
+    users = _github(_github(_alice(), "user_alice", "alice"), "user_bob", "alice")
+    app = _app(users, hub)
+    assert _as(app, BOB_KEY, "/api/core/v1/codex", {})[0] == 201
+    assert _as(app, USER_KEY, "/api/core/v1/codex", {})[0] == 403  # the GitHub account's one is used
+    assert hub.records.get("user_alice", (0, {}))[1].get(server.MADE_KEY, 0) == 0
+
+
+def test_a_refusal_in_the_own_record_gives_the_github_count_back(hub_env, monkeypatch):
+    hub = FakeHub()
+    app, connect = _switching(monkeypatch, hub)
+    connect("111")
+    assert _as(app, USER_KEY, "/me/projects", method="GET")[0] == 200  # joined with nothing made
+    connect(None)
+    assert _made(app) == 2  # made in the own record only
+    connect("111")
+    assert _as(app, USER_KEY, "/api/core/v1/codex", {})[0] == 403
+    assert list(hub.records["gh_111"][1][server.CLOUDS_KEY].values())[0][server.MADE_KEY] == 0
+
+
+def test_a_github_account_with_no_verification_status_keeps_the_accounts_own_record(hub_env):
+    users = _github(_alice(), "user_alice", "alice")
+    del users.users["user_alice"]["external_accounts"][1]["verification"]
+    hub = FakeHub()
+    assert _as(_app(users, hub), USER_KEY, "/me/projects", {"name": "o/b"})[0] == 200
+    assert set(hub.records) == {"user_alice"}
+
+
+def test_xo_platform_names_the_platform_whatever_host_reaches_it(hub_env, monkeypatch):
+    monkeypatch.setenv("XO_CORE_API_URL", "https://other-host.example.com")
+    monkeypatch.setenv("XO_PLATFORM", "XO.example.com")
+    assert server.Config().platform == "xo.example.com"
+    monkeypatch.setenv("XO_PLATFORM", "not a name!")
+    with pytest.raises(XoError, match="XO_PLATFORM"):
+        server.Config()
+    monkeypatch.delenv("XO_PLATFORM")
+    assert server.Config().platform == "other-host.example.com"

@@ -94,9 +94,11 @@ overrides it; `https://app.xo.builders/api/core/v1` keeps the old one.
   Creates now need Clerk and, with the hub on, the hub: an outage of either stops them, and a user
   whose xo data is already near 6KB gets a 422.
   **It caps only creates sent here.** XO's platform takes the same key directly, so a user who
-  calls it without xo is bounded only by XO's own limits. With the hub on, Clerk accounts with the
-  same GitHub account connected share one count per XO platform ("One record per GitHub account"
-  below); otherwise it is per Clerk account, not per person: with open sign-up a person can make
+  calls it without xo is bounded only by XO's own limits. With the hub on, a create by a user with
+  a GitHub account connected counts both in that GitHub account's count for this XO platform
+  (shared by every Clerk account with it) and in their Clerk account's own, and either at the cap
+  refuses it ("One record per GitHub account" below); so switching or disconnecting GitHub never
+  gives a Clerk account more. Still, it is per account, not per person: with open sign-up a person can make
   more accounts, so Clerk's sign-up protections (email
   verification, bot protection) are the real bound. It trusts XO's 4xx to mean nothing was made.
 - **A budget for XO.** All requests passed on share `XO_CORE_PER_SECOND` (default 10 a second per
@@ -230,6 +232,7 @@ Environment only, so the secret never lands in shell history or the process list
 | `XO_CLERK_PER_SECOND` | no | calls to Clerk per second for the whole process; default 20 |
 | `XO_CORE_PER_SECOND` | no | requests passed on to XO per second for the whole process; default 10 |
 | `XO_SERVE_MAX_CONNECTIONS` | no | connections served at once; default 64, then 503 |
+| `XO_PLATFORM` | no | the name a GitHub user's hub record keeps this XO platform's spaces and count under (letters, digits, dots, dashes); default the host of `XO_CORE_API_URL`. Set it before moving `XO_CORE_API_URL` to another host of the same platform |
 | `XO_MAX_CLOUD_SPACES` | no | cloud spaces one account may create through this server, both create routes together; default 3, then 403. XO's platform, reached directly, is not bound by it |
 | `CLERK_API_URL` | no | default `https://api.clerk.com`; tests point it at a fake |
 | `XO_CORE_API_URL` | no | where `/api/core/v1` goes; default the `xo` address in `src/xo/services.json` (`https://dev.xo.builders`) plus `/api/core/v1`; https only. `/config` reports it as `xo.url` |
@@ -319,11 +322,14 @@ that record instead. Everything else stays as described here, the limits include
   and invites. Spaces and `cloud_spaces_made` belong to the XO platform that made them, so the
   record keeps them per platform (`clouds`, by the host of `XO_CORE_API_URL`) and each server
   shows only its own platform's spaces and counts against its own platform's cap; two accounts of
-  one GitHub account on one platform share one count.
+  one GitHub account on one platform share one count. The platform's name is `XO_PLATFORM`, else
+  the host of `XO_CORE_API_URL`: set `XO_PLATFORM` before moving `XO_CORE_API_URL` to another host
+  of the same platform, or its spaces stop showing and its counts start again.
   - **Joining.** The first time a Clerk account reads the GitHub record, what it had on its own
     (its own hub record, else xo's keys of its Clerk private metadata) is brought in once: projects
     and invites it lacks, spaces under names it lacks (this server's platform), up to the usual
-    limits, and the counts added together, so joining never frees a space. If the result would
+    limits, and the counts added together, so joining never frees a space. Creates go on counting
+    in the account's own record too (above). If the result would
     pass 6KB only the count comes along. The account's own record is never changed, and
     `joined` in the record names the accounts brought in (at most 32).
   - **Connecting, disconnecting, moving.** The server asks Clerk which record is the user's at
@@ -332,6 +338,12 @@ that record instead. Everything else stays as described here, the limits include
     that GitHub account next (only its owner can: Clerk verifies it with GitHub) gets its record.
     An invite names its sender's Clerk account, so one sent through the other server shows its
     sender as gone there.
+  - **Clerk on every read.** Which record is a user's comes from their Clerk record, so with the
+    hub on, reading xo data asks Clerk once a minute per user and server instance, and a Clerk
+    outage stops those reads too.
+  - **Rolling back** to a server without this leaves GitHub records on the hub unread: users see
+    their own records again as they were at joining (counts included, since creates also count
+    there), and what they changed since stays in the GitHub record.
   - **Trust.** Any server with a hub key can already act as any builder and read any record, so a
     development server's Clerk instance is trusted as much as production's: protect its keys the
     same way.

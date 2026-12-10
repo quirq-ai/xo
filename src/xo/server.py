@@ -157,6 +157,8 @@ XO_KEYS = ("projects", "spaces", "shared", MADE_KEY)
 # and each server sees only its own. JOINED_KEY names the Clerk accounts whose own data was brought
 # in, once each. Without GitHub, the record stays the Clerk account's own.
 GH_RECORD = "gh_"
+PLATFORM_ENV = "XO_PLATFORM"
+PLATFORM = re.compile(r"[a-z0-9][a-z0-9.-]{0,99}")
 CLOUD_XO_KEYS = ("spaces", MADE_KEY)
 CLOUDS_KEY = "clouds"
 JOINED_KEY = "joined"
@@ -302,6 +304,12 @@ class Config:
         self.secret = secret
         self.clerk_url = _upstream(CLERK_URL_ENV, os.environ.get(CLERK_URL_ENV) or DEFAULT_CLERK_URL)
         self.core_url = _upstream(CORE_ENV, os.environ.get(CORE_ENV) or DEFAULT_CORE_URL)
+        # The name a GitHub user's hub record keeps this platform's spaces and count under (GH_RECORD).
+        # Set it to keep that name when XO_CORE_API_URL moves to another host of the same platform.
+        self.platform = (os.environ.get(PLATFORM_ENV, "").strip()
+                         or urllib.parse.urlsplit(self.core_url).hostname or "").lower()
+        if not PLATFORM.fullmatch(self.platform):
+            raise XoError(f"{PLATFORM_ENV} must be a name of letters, digits, dots and dashes")
         self.admin_ids = _list_env("XO_ADMIN_KEY_IDS")
         self.editable = {"publicMetadata": _list_env("XO_EDITABLE_PUBLIC_KEYS"),
                          "privateMetadata": _list_env("XO_EDITABLE_PRIVATE_KEYS")}
@@ -403,14 +411,18 @@ def _joined(doc: dict, own: dict, subject: str, cloud: str) -> dict:
     return out
 
 
-def _github_of(user: dict) -> dict | None:
-    """The GitHub account a Clerk user connected, verified by GitHub: {"id", "login"}, else None."""
+def _github_of(user: dict, strict: bool = False) -> dict | None:
+    """The GitHub account a Clerk user connected, verified by GitHub: {"id", "login"}, else None.
+    `strict`: only one whose verification Clerk reports as "verified" (an account with no status
+    passes otherwise)."""
     accounts = user.get("external_accounts")
     for a in accounts if isinstance(accounts, list) else []:
         if not isinstance(a, dict) or a.get("provider") != GITHUB_PROVIDER:
             continue
         verification = a.get("verification")
         if isinstance(verification, dict) and verification.get("status") not in (None, "verified"):
+            continue
+        if strict and not (isinstance(verification, dict) and verification.get("status") == "verified"):
             continue
         uid, login = a.get("provider_user_id"), a.get("username")
         if isinstance(uid, str) and GITHUB_ID.fullmatch(uid) and isinstance(login, str) and GITHUB_LOGIN.fullmatch(login):
@@ -1458,46 +1470,69 @@ class App:
             raise _Forwarded(*self.core.forward(method, path, token, None))
         # A create: it counts toward the account's cap, so the key is checked with Clerk first.
         key, token, who = self._caller(headers, "core", CORE_PREFIX + path)
-        self._take_cloud_space(key["subject"], who)
+        taken = self._take_cloud_space(key["subject"], who)
         status, answer = self.core.forward(method, path, token, body)
         if 400 <= status < 500 or isinstance(answer, _NotSent):
-            self._give_back_cloud_space(key["subject"], who)
+            self._give_back_cloud_space(key["subject"], who, taken)
         raise _Forwarded(status, answer)
 
-    def _take_cloud_space(self, subject: str, who: dict) -> None:
+    def _take_cloud_space(self, subject: str, who: dict) -> list[str | None]:
         """Count one more cloud space made by this account, or refuse (403) once it has made
-        XO_MAX_CLOUD_SPACES. Done before XO is asked, so a create XO may have received still counts."""
+        XO_MAX_CLOUD_SPACES. Done before XO is asked, so a create XO may have received still counts.
+
+        With the hub on, a user with a GitHub record (_record_key) is counted twice: in that record
+        (shared by every Clerk account of the GitHub account, on this platform) and in their Clerk
+        account's own record, and refused when either is at the cap. So neither more Clerk accounts
+        for one GitHub account, nor switching or disconnecting GitHub, gives one Clerk account more.
+        The records counted, for _give_back_cloud_space."""
         cap = self.cfg.max_cloud_spaces
-        target: list[int] = []
+        records: list[str | None] = [None]
+        if self.hub:
+            shared = self._record_key(subject, who)
+            # The GitHub record first: on its first read it brings in the own record's count as it
+            # stands, before this create is counted there too.
+            records = ([shared] if shared != subject else []) + [subject]
+        taken: list[str | None] = []
+        for record in records:
+            target: list[int] = []
 
-        def step(private: dict, wrote: bool) -> tuple[str, dict]:
-            made = private.get(MADE_KEY, 0)
-            if not isinstance(made, int) or isinstance(made, bool) or made < 0:
-                raise self._refuse(who, 409, f"Your xo data `{MADE_KEY}` is not a count; nothing was created")
-            if wrote and target and made >= target[0]:
-                return "done", {MADE_KEY: made}
-            if made >= cap:
-                raise self._refuse(who, 403, f"This account has made {made} cloud spaces through xo, the most one "
-                                             f"account may ({cap}); nothing was created. Ask the xo team for more")
-            target[:] = [made + 1]
-            return "write", {MADE_KEY: made + 1}
+            def step(private: dict, wrote: bool, target=target) -> tuple[str, dict]:
+                made = private.get(MADE_KEY, 0)
+                if not isinstance(made, int) or isinstance(made, bool) or made < 0:
+                    raise self._refuse(who, 409, f"Your xo data `{MADE_KEY}` is not a count; nothing was created")
+                if wrote and target and made >= target[0]:
+                    return "done", {MADE_KEY: made}
+                if made >= cap:
+                    raise self._refuse(who, 403, f"This account has made {made} cloud spaces through xo, the most "
+                                                 f"one account may ({cap}); nothing was created. Ask the xo team "
+                                                 "for more")
+                target[:] = [made + 1]
+                return "write", {MADE_KEY: made + 1}
 
-        self._change_keys(subject, who, step, "cloud spaces",
-                          "Your cloud space count changed while this ran; try again")
+            try:
+                self._change_keys(subject, who, step, "cloud spaces",
+                                  "Your cloud space count changed while this ran; try again", record=record)
+            except _Reply:
+                self._give_back_cloud_space(subject, who, taken)
+                raise
+            taken.append(record)
+        return taken
 
-    def _give_back_cloud_space(self, subject: str, who: dict) -> None:
-        """XO refused the create, or never got it, so it made nothing: give the count back. Best effort: if this
-        fails, the account has one fewer space left, never one more."""
+    def _give_back_cloud_space(self, subject: str, who: dict, taken: list[str | None]) -> None:
+        """XO refused the create, or never got it, so it made nothing: give the count back to each
+        record _take_cloud_space counted it in. Best effort: if this fails, the account has one
+        fewer space left, never one more."""
         def step(private: dict, wrote: bool) -> tuple[str, dict]:
             made = private.get(MADE_KEY, 0)
             if wrote or not isinstance(made, int) or isinstance(made, bool) or made <= 0:
                 return "done", {MADE_KEY: made}
             return "write", {MADE_KEY: made - 1}
 
-        try:
-            self._change_keys(subject, {**who, "givenBack": True}, step, "cloud spaces", "busy")
-        except _Reply:
-            pass
+        for record in taken:
+            try:
+                self._change_keys(subject, {**who, "givenBack": True}, step, "cloud spaces", "busy", record=record)
+            except _Reply:
+                pass
 
     def _me(self, key: dict) -> dict:
         subject = key["subject"]
@@ -1575,7 +1610,7 @@ class App:
             if hit and now - hit[0] < RECORD_KEY_SECONDS:
                 return hit[1]
             user = self._user(subject, who)
-        github = _github_of(user) if USER_ID.fullmatch(subject) else None
+        github = _github_of(user, strict=True) if USER_ID.fullmatch(subject) else None
         key = GH_RECORD + github["id"] if github else subject
         with self._lock:
             if len(self._record_keys) >= ME_CACHE_PRUNE_AT:
@@ -1584,10 +1619,11 @@ class App:
         return key
 
     def _cloud(self) -> str:
-        """The XO platform this server creates spaces on: the host of XO_CORE_API_URL."""
-        return (urllib.parse.urlsplit(self.cfg.core_url).hostname or "").lower()
+        """The XO platform this server creates spaces on: XO_PLATFORM, else the host of XO_CORE_API_URL."""
+        return self.cfg.platform
 
-    def _record(self, subject: str, who: dict | None = None, user: dict | None = None) -> tuple[int, str, dict, dict]:
+    def _record(self, subject: str, who: dict | None = None, user: dict | None = None,
+                name: str | None = None) -> tuple[int, str, dict, dict]:
         """The user's hub record: its version, name, document as stored, and xo's keys as this server
         sees them. A user with no record yet gets one holding the xo keys of their Clerk private
         metadata, written only if nobody wrote one meanwhile; Clerk keeps its copy, since xo deletes
@@ -1596,7 +1632,7 @@ class App:
         A GitHub record (_record_key) is shared by every Clerk account of that GitHub account. The
         first time one of them reads it, what that account had (its own hub record, else its Clerk
         private metadata) is brought in, once (_joined); its own record stays as it was."""
-        name = self._record_key(subject, who, user)
+        name = name or self._record_key(subject, who, user)
         if name == subject:
             version, doc = self._hub(lambda: self.hub.record(subject), who)
             if version:
@@ -1693,7 +1729,8 @@ class App:
 
         return self._change_keys(subject, who, keyed, what, busy, settled)[field]
 
-    def _change_keys(self, subject: str, who: dict, step, what: str, busy, settled=None) -> dict:
+    def _change_keys(self, subject: str, who: dict, step, what: str, busy, settled=None,
+                     record: str | None = None) -> dict:
         """_change for one or more top-level keys at once: step(private metadata, wrote) answers
         ("done" | "write", {key: value}), and the merge sent to Clerk names only those keys, in one
         write, held to PRIVATE_BUDGET as a whole. A write of `shared` alone is not: a share checks
@@ -1705,7 +1742,7 @@ class App:
             lock = self._project_locks.setdefault(subject, threading.Lock())
         with lock:
             if self.hub:
-                first, private, value = self._change_in_hub(subject, who, step, busy)
+                first, private, value = self._change_in_hub(subject, who, step, busy, record)
             else:
                 first, private, value = self._change_in_clerk(subject, who, step, what, busy)
         with self._lock:
@@ -1722,7 +1759,7 @@ class App:
         self.audit(**who, outcome=200, count=counts[0] if len(counts) == 1 else counts, **extra)  # never names or values
         return value
 
-    def _change_in_hub(self, subject: str, who: dict, step, busy) -> tuple[dict, dict, dict]:
+    def _change_in_hub(self, subject: str, who: dict, step, busy, record: str | None = None) -> tuple[dict, dict, dict]:
         """_change_keys against the hub's record: read it, let `step` decide, and write the record
         only if it is still the one read (compare-and-swap), so a racing write is never lost: on a
         conflict the record is read again and `step` decides again. The first and last records read,
@@ -1730,7 +1767,7 @@ class App:
         wrote, first, outcome, value, private = False, None, None, {}, {}
         started = time.monotonic()
         for attempt in range(PROJECT_TRIES + 1):
-            version, name, doc, private = self._record(subject, who)
+            version, name, doc, private = self._record(subject, who, name=record)
             first = private if first is None else first
             outcome, value = step(private, wrote)
             # As with Clerk: no retry write once a slow hub has used HUB_TIMEOUT, so the request ends
@@ -2023,11 +2060,11 @@ class App:
             raise self._refuse(who, 422, f"Recording it would take your private metadata past "
                                          f"{PRIVATE_BUDGET // 1024}KB (Clerk keeps 8KB, and XO needs the rest); "
                                          "nothing was created" + _invites_note(private))
-        self._take_cloud_space(key["subject"], who)
+        taken = self._take_cloud_space(key["subject"], who)
         status, answer = self.core.forward("POST", f"/{kind}", token, json.dumps(create).encode())
         if not 200 <= status < 300:
             if 400 <= status < 500 or isinstance(answer, _NotSent):
-                self._give_back_cloud_space(key["subject"], who)
+                self._give_back_cloud_space(key["subject"], who, taken)
             self.audit(**who, outcome=status, xo=status)
             raise _Forwarded(status, answer)
         made = answer.get("data") if isinstance(answer.get("data"), dict) else {}

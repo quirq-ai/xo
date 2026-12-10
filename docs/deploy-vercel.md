@@ -357,9 +357,9 @@ Do not switch to production credentials until all of these hold:
    for key checks past 100,000 a month. TODO(suraj): choose one.
 
 3. **A cap on cloud spaces per account.** `XO_MAX_CLOUD_SPACES` (default 3) bounds the creates
-   sent through this server, per account: per GitHub account for those who connected one, else per
-   Clerk account (a person with several accounts gets it for each: turn on Clerk's sign-up
-   protections). Set it to the number you accept per account before sign-up opens.
+   sent through this server, per Clerk account, and for those who connected GitHub also per GitHub
+   account on each XO platform (a person with several accounts and GitHub accounts gets it for
+   each: turn on Clerk's sign-up protections). Set it to the number you accept per account before sign-up opens.
    It cannot bound a user who calls XO's platform directly with the same key: ask XO whether its
    production platform limits spaces per account.
 
