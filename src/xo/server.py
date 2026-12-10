@@ -146,9 +146,22 @@ MAX_HUB_ANSWER = 1024 * 1024
 # The cloud spaces an account has made through this server, counted in its own xo data. A create
 # takes one before XO is asked, and gives it back only when XO refuses (4xx). Spaces are never
 # deleted through xo, so this is a lifetime cap; an admin may lower the count through
-# /user-metadata to allow more.
+# /user-metadata to allow more (hub off only). With the hub on, see GH_RECORD below.
 MADE_KEY = "cloud_spaces_made"
 XO_KEYS = ("projects", "spaces", "shared", MADE_KEY)
+# With the hub on, a user who connected GitHub to their account keeps their xo data in one hub record
+# named after that GitHub account (GH_RECORD + its numeric id), whichever Clerk instance (and so
+# whichever xo server) they signed in through: so the same person on a production and a development
+# server shares one set of projects and invites. Spaces and MADE_KEY belong to the XO platform that
+# made them, so the record keeps them per platform (under CLOUDS_KEY, by the host of XO_CORE_API_URL)
+# and each server sees only its own. JOINED_KEY names the Clerk accounts whose own data was brought
+# in, once each. Without GitHub, the record stays the Clerk account's own.
+GH_RECORD = "gh_"
+CLOUD_XO_KEYS = ("spaces", MADE_KEY)
+CLOUDS_KEY = "clouds"
+JOINED_KEY = "joined"
+MAX_JOINED = 32
+RECORD_KEY_SECONDS = 60  # how long the server trusts its answer to "which record is this user's"
 CLERK_URL_ENV = "CLERK_API_URL"
 DEFAULT_CLERK_URL = "https://api.clerk.com"
 CLERK_TIMEOUT = 10.0
@@ -327,6 +340,67 @@ def _github_connect(frontend: str | None) -> str | None:
     if host and host.startswith("clerk."):
         return f"https://accounts.{host[len('clerk.'):]}/user"
     return None
+
+
+def _cloud_view(doc: dict, cloud: str) -> dict:
+    """xo's keys of a GitHub record (see GH_RECORD) as the server on platform `cloud` sees them:
+    the shared keys, and that platform's own spaces and count."""
+    shown = {k: doc[k] for k in XO_KEYS if k not in CLOUD_XO_KEYS and k in doc}
+    own = doc.get(CLOUDS_KEY, {}).get(cloud, {})
+    return {**shown, **{k: own[k] for k in CLOUD_XO_KEYS if k in own}}
+
+
+def _cloud_write(doc: dict, cloud: str, value: dict) -> dict:
+    """The GitHub record `doc` with xo's keys in `value` written as the server on platform `cloud`
+    sees them: the shared keys at the top, spaces and the count under that platform."""
+    out = {**doc, **{k: v for k, v in value.items() if k not in CLOUD_XO_KEYS}}
+    mine = {k: v for k, v in value.items() if k in CLOUD_XO_KEYS}
+    if mine:
+        clouds = dict(doc.get(CLOUDS_KEY, {}))
+        clouds[cloud] = {**clouds.get(cloud, {}), **mine}
+        out[CLOUDS_KEY] = clouds
+    return out
+
+
+def _joined(doc: dict, own: dict, subject: str, cloud: str) -> dict:
+    """The GitHub record `doc` with what one Clerk account had on its own (`own`: its own record or
+    its Clerk private metadata, as made by this server on platform `cloud`) brought in, and that
+    account marked as joined. Lists gain what they lack (projects by value, invites by sender and
+    item, spaces by name, up to MAX_SPACES and MAX_INVITES); the counts add up, so a join never
+    gives anyone more cloud spaces. Anything that is not as xo writes it, or a result past
+    PRIVATE_BUDGET, is left out: it stays in that account's own record, untouched."""
+    shown = _cloud_view(doc, cloud)
+    add: dict = {}
+    mine, theirs = shown.get("projects", []), own.get("projects", [])
+    if isinstance(mine, list) and isinstance(theirs, list):
+        more = [p for p in theirs if isinstance(p, str) and p not in mine]
+        if more:
+            add["projects"] = [*mine, *more]
+    mine, theirs = shown.get("shared", []), own.get("shared", [])
+    if isinstance(mine, list) and isinstance(theirs, list):
+        seen = {(e.get("from"), str(e.get("item", "")).casefold()) for e in mine if isinstance(e, dict)}
+        more = [e for e in theirs if _invite_ok(e) and (e["from"], str(e["item"]).casefold()) not in seen]
+        if more:
+            add["shared"] = [*mine, *more][:max(MAX_INVITES, len(mine))]
+    mine, theirs = shown.get("spaces", []), own.get("spaces", [])
+    if isinstance(mine, list) and isinstance(theirs, list) and \
+            all(isinstance(e, dict) and isinstance(e.get("name"), str) for e in mine):
+        names_had = {e["name"].casefold() for e in mine}
+        more = []
+        for e in theirs:
+            if isinstance(e, dict) and isinstance(e.get("name"), str) and e["name"].casefold() not in names_had:
+                names_had.add(e["name"].casefold())
+                more.append(e)
+        if more:
+            add["spaces"] = [*mine, *more][:max(MAX_SPACES, len(mine))]
+    mine, theirs = shown.get(MADE_KEY, 0), own.get(MADE_KEY, 0)
+    if all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in (mine, theirs)) and theirs:
+        add[MADE_KEY] = mine + theirs
+    if add and _size({**shown, **add}) > PRIVATE_BUDGET:
+        add = {k: v for k, v in add.items() if k == MADE_KEY}  # the count always comes along
+    out = _cloud_write(doc, cloud, add)
+    out[JOINED_KEY] = [*doc.get(JOINED_KEY, []), subject]
+    return out
 
 
 def _github_of(user: dict) -> dict | None:
@@ -996,6 +1070,7 @@ class App:
         self._lock = threading.Lock()
         self._hits: collections.OrderedDict[tuple[str, str], list[float]] = collections.OrderedDict()
         self._me_cache: dict[str, tuple[float, dict]] = {}
+        self._record_keys: dict[str, tuple[float, str]] = {}  # Clerk user id -> (when, hub record name)
         self._project_locks: dict[str, threading.Lock] = {}  # one change per user at a time, per instance
         # What the status page shows: counts and the last ACTIVITY_KEPT requests, each only its time,
         # method, route template, status and duration (never a key, user id, path or address).
@@ -1477,24 +1552,89 @@ class App:
             raise reply from None
 
     def _stored(self, subject: str, who: dict | None = None, user: dict | None = None) -> tuple[int | None, Any]:
-        """What xo keeps for the user (`projects`, `spaces`, `shared`), and the hub record's version.
+        """What xo keeps for the user (`projects`, `spaces`, `shared`, MADE_KEY), and the hub record's
+        version.
 
-        Hub off: the user's Clerk private metadata as it is (version None). Hub on: the hub's record.
-        A user with no record yet gets one holding the xo keys of their Clerk private metadata, written
-        only if nobody wrote one meanwhile; Clerk keeps its copy, since xo deletes nothing, and so
-        a share to someone not yet copied copies them first. `user` is the user's Clerk record when
-        the caller already has it."""
+        Hub off: the user's Clerk private metadata as it is (version None). Hub on: the hub's record,
+        as this server sees it (_record). `user` is the user's Clerk record when the caller already
+        has it."""
         if not self.hub:
             return None, (user or self._user(subject)).get("private_metadata")
-        version, doc = self._hub(lambda: self.hub.record(subject), who)
-        if version:
-            return version, doc
-        private = (user or self._user(subject, who)).get("private_metadata")
-        copied = {k: private[k] for k in XO_KEYS if k in private} if isinstance(private, dict) else {}
-        try:
-            return self._hub(lambda: self.hub.put(subject, 0, copied), who), copied
-        except HubConflict:  # another request copied it first: that copy stands
-            return self._hub(lambda: self.hub.record(subject), who)
+        version, _, _, shown = self._record(subject, who, user)
+        return version, shown
+
+    def _record_key(self, subject: str, who: dict | None = None, user: dict | None = None) -> str:
+        """The hub record that holds the user's xo data: their GitHub account's (GH_RECORD + its
+        numeric id, as GitHub verified it to Clerk) when they connected one, else their own (their
+        Clerk user id). Asked of Clerk at most once per RECORD_KEY_SECONDS per user, so connecting
+        or disconnecting GitHub takes up to that long to count here."""
+        now = self.clock()
+        if user is None:
+            with self._lock:
+                hit = self._record_keys.get(subject)
+            if hit and now - hit[0] < RECORD_KEY_SECONDS:
+                return hit[1]
+            user = self._user(subject, who)
+        github = _github_of(user) if USER_ID.fullmatch(subject) else None
+        key = GH_RECORD + github["id"] if github else subject
+        with self._lock:
+            if len(self._record_keys) >= ME_CACHE_PRUNE_AT:
+                self._record_keys = {s: e for s, e in self._record_keys.items() if now - e[0] < RECORD_KEY_SECONDS}
+            self._record_keys[subject] = (now, key)
+        return key
+
+    def _cloud(self) -> str:
+        """The XO platform this server creates spaces on: the host of XO_CORE_API_URL."""
+        return (urllib.parse.urlsplit(self.cfg.core_url).hostname or "").lower()
+
+    def _record(self, subject: str, who: dict | None = None, user: dict | None = None) -> tuple[int, str, dict, dict]:
+        """The user's hub record: its version, name, document as stored, and xo's keys as this server
+        sees them. A user with no record yet gets one holding the xo keys of their Clerk private
+        metadata, written only if nobody wrote one meanwhile; Clerk keeps its copy, since xo deletes
+        nothing, and so a share to someone not yet copied copies them first.
+
+        A GitHub record (_record_key) is shared by every Clerk account of that GitHub account. The
+        first time one of them reads it, what that account had (its own hub record, else its Clerk
+        private metadata) is brought in, once (_joined); its own record stays as it was."""
+        name = self._record_key(subject, who, user)
+        if name == subject:
+            version, doc = self._hub(lambda: self.hub.record(subject), who)
+            if version:
+                return version, name, doc, doc
+            private = (user or self._user(subject, who)).get("private_metadata")
+            copied = {k: private[k] for k in XO_KEYS if k in private} if isinstance(private, dict) else {}
+            try:
+                return self._hub(lambda: self.hub.put(subject, 0, copied), who), name, copied, copied
+            except HubConflict:  # another request copied it first: that copy stands
+                version, doc = self._hub(lambda: self.hub.record(subject), who)
+                return version, name, doc, doc
+        cloud = self._cloud()
+        own: dict | None = None
+        for _ in range(PROJECT_TRIES + 1):
+            version, doc = self._hub(lambda: self.hub.record(name), who)
+            doc = {} if doc is None else doc
+            joined, clouds = doc.get(JOINED_KEY, []), doc.get(CLOUDS_KEY, {})
+            if not isinstance(joined, list) or not isinstance(clouds, dict) or \
+                    not all(isinstance(c, dict) for c in clouds.values()):
+                error = "Your xo data on the hub is not as xo wrote it; nothing was changed"
+                raise self._refuse(who, 409, error) if who else _Reply(409, error)
+            if subject in joined or len(joined) >= MAX_JOINED:
+                return version, name, doc, _cloud_view(doc, cloud)
+            if own is None:
+                own_version, own_doc = self._hub(lambda: self.hub.record(subject), who)
+                if own_version:
+                    own = own_doc if isinstance(own_doc, dict) else {}
+                else:
+                    private = (user or self._user(subject, who)).get("private_metadata")
+                    own = {k: private[k] for k in XO_KEYS if k in private} if isinstance(private, dict) else {}
+            merged = _joined(doc, own, subject, cloud)
+            try:
+                version = self._hub(lambda: self.hub.put(name, version, merged), who)
+                return version, name, merged, _cloud_view(merged, cloud)
+            except HubConflict:
+                continue  # someone else wrote first: read it again
+        error = "Your xo data changed while this ran; try again"
+        raise self._refuse(who, 503, error) if who else _Reply(503, error)
 
     def _private_shown(self, subject: str, user: dict, who: dict | None = None) -> Any:
         """The private metadata /me shows: with the hub on, xo's keys come from the hub. A hub that
@@ -1590,8 +1730,7 @@ class App:
         wrote, first, outcome, value, private = False, None, None, {}, {}
         started = time.monotonic()
         for attempt in range(PROJECT_TRIES + 1):
-            version, private = self._stored(subject, who)
-            private = {} if private is None else private
+            version, name, doc, private = self._record(subject, who)
             first = private if first is None else first
             outcome, value = step(private, wrote)
             # As with Clerk: no retry write once a slow hub has used HUB_TIMEOUT, so the request ends
@@ -1601,8 +1740,9 @@ class App:
             if set(value) != {"shared"} and _size({**private, **value}) > PRIVATE_BUDGET:
                 raise self._refuse(who, 422, f"That would take your xo data past {PRIVATE_BUDGET // 1024}KB; "
                                              "nothing was changed" + _invites_note(private))
+            written = {**private, **value} if name == subject else _cloud_write(doc, self._cloud(), value)
             try:
-                self._hub(lambda: self.hub.put(subject, version, {**private, **value}), who)
+                self._hub(lambda: self.hub.put(name, version, written), who)
                 wrote = True
             except HubConflict:
                 continue  # someone else wrote first: read it again

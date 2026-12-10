@@ -489,3 +489,162 @@ def test_the_cloud_space_count_lives_in_the_hub_and_a_racing_create_is_counted(h
     assert hub.records["user_alice"][1][server.MADE_KEY] == 2
     assert app.core.calls == [("POST", "/codex", USER_KEY, {})]
     assert users.patches == []  # never in Clerk
+
+
+# One person, two xo servers (production and development Clerk), one hub: with the same GitHub
+# account connected, both read and write one record named after that GitHub account.
+
+PROD_CORE, DEV_CORE = "https://xo.example.com", "https://dev.xo.example.com"
+
+
+class _OtherClerk(_Users):
+    """A second Clerk instance: the same API keys belong to other user ids there (SYNTHETIC)."""
+
+    def verify_key(self, secret: str) -> dict:
+        key = super().verify_key(secret)
+        return {**key, "subject": key["subject"] + "Prod"}
+
+
+def _servers(monkeypatch, hub, dev_users=None, prod_users=None, uid="583231"):
+    """A development server (dev Clerk, dev XO) and a production one (its own Clerk, prod XO), with
+    Alice's GitHub account `uid` connected in both, on one hub."""
+    dev_users = dev_users or _github(_alice(), "user_alice", "alice", uid=uid)
+    prod_users = prod_users or _github(_OtherClerk({"user_aliceProd": ("alice", {}), "user_bobProd": ("bob", {})}),
+                                       "user_aliceProd", "alice", uid=uid)
+    monkeypatch.setenv("XO_CORE_API_URL", DEV_CORE)
+    dev = _app(dev_users, hub)
+    monkeypatch.setenv("XO_CORE_API_URL", PROD_CORE)
+    prod = _app(prod_users, hub)
+    return dev, prod, dev_users, prod_users
+
+
+def test_one_github_account_is_one_set_of_projects_on_both_servers(hub_env, monkeypatch):
+    hub = FakeHub()
+    dev, prod, dev_users, prod_users = _servers(monkeypatch, hub)
+    assert _as(dev, USER_KEY, "/me/projects", method="GET")[1]["data"]["projects"] == ["o/a"]  # brought in
+    assert _as(prod, USER_KEY, "/me/projects", {"name": "o/b"})[1]["data"]["projects"] == ["o/a", "o/b"]
+    dev._me_cache.clear()
+    assert _as(dev, USER_KEY, "/me/projects", method="GET")[1]["data"]["projects"] == ["o/a", "o/b"]
+    version, doc = hub.records["gh_583231"]
+    assert doc["projects"] == ["o/a", "o/b"] and doc[server.JOINED_KEY] == ["user_alice", "user_aliceProd"]
+    assert "user_aliceProd" not in hub.records  # a GitHub user's data is in the GitHub record only
+    assert dev_users.patches == [] and prod_users.patches == []
+
+
+def test_spaces_and_the_cap_stay_with_the_xo_platform_that_made_them(hub_env, monkeypatch):
+    monkeypatch.setenv("XO_MAX_CLOUD_SPACES", "1")
+    hub = FakeHub()
+    dev, prod, _, _ = _servers(monkeypatch, hub)
+    made = {"kind": "codex", "name": "play", "body": {}}
+    assert _as(dev, USER_KEY, "/me/spaces", made)[0] == 200
+    assert _as(dev, USER_KEY, "/me/spaces", {**made, "name": "more"})[0] == 403  # dev's one is used
+    assert _as(prod, USER_KEY, "/me/spaces", method="GET")[1]["data"]["spaces"] == []  # not prod's XO
+    assert _as(prod, USER_KEY, "/me/spaces", made)[0] == 200  # prod's own one, same name is fine
+    assert _as(prod, USER_KEY, "/api/core/v1/codex", {})[0] == 403
+    doc = hub.records["gh_583231"][1]
+    assert set(doc[server.CLOUDS_KEY]) == {"dev.xo.example.com", "xo.example.com"}
+    assert all(c[server.MADE_KEY] == 1 and [s["name"] for s in c["spaces"]] == ["play"]
+               for c in doc[server.CLOUDS_KEY].values())
+    assert "spaces" not in doc and server.MADE_KEY not in doc
+
+
+def test_two_accounts_of_one_github_on_one_platform_share_one_count(hub_env, monkeypatch):
+    """Two Clerk accounts, one GitHub account, one XO platform: one count, so no extra spaces."""
+    monkeypatch.setenv("XO_MAX_CLOUD_SPACES", "2")
+    monkeypatch.setenv("XO_CORE_API_URL", PROD_CORE)
+    hub = FakeHub()
+    users = _github(_github(_alice(), "user_alice", "alice"), "user_bob", "alice")
+    app = _app(users, hub)
+    assert _as(app, USER_KEY, "/api/core/v1/codex", {})[0] == 201
+    assert _as(app, BOB_KEY, "/api/core/v1/codex", {})[0] == 201
+    assert _as(app, BOB_KEY, "/api/core/v1/codex", {})[0] == 403
+    assert _as(app, USER_KEY, "/api/core/v1/codex", {})[0] == 403
+
+
+def test_joining_brings_an_accounts_own_record_in_once_and_leaves_it_as_it_was(hub_env, monkeypatch):
+    monkeypatch.setenv("XO_CORE_API_URL", DEV_CORE)
+    own = {"projects": ["o/a", "o/old"], "spaces": [{"name": "dev", "rev": 2, "projects": []},
+                                                    {"name": "Same", "rev": 1, "projects": []}],
+           server.MADE_KEY: 2, "shared": []}
+    there = {"projects": ["o/a", "o/new"], server.JOINED_KEY: ["user_aliceProd"],
+             server.CLOUDS_KEY: {"dev.xo.example.com": {"spaces": [{"name": "same", "rev": 5, "projects": []}],
+                                                        server.MADE_KEY: 1},
+                                 "xo.example.com": {server.MADE_KEY: 3}}}
+    hub = FakeHub()
+    hub.records = {"user_alice": (4, own), "gh_583231": (7, there)}
+    app = _app(_github(_alice(), "user_alice", "alice"), hub)
+    assert _as(app, USER_KEY, "/me/projects", method="GET")[1]["data"]["projects"] == ["o/a", "o/new", "o/old"]
+    version, doc = hub.records["gh_583231"]
+    assert version == 8 and doc[server.JOINED_KEY] == ["user_aliceProd", "user_alice"]
+    dev_cloud = doc[server.CLOUDS_KEY]["dev.xo.example.com"]
+    assert [s["name"] for s in dev_cloud["spaces"]] == ["same", "dev"]  # by name, case aside: theirs stays
+    assert dev_cloud[server.MADE_KEY] == 3  # counts add up: a join never frees a space
+    assert doc[server.CLOUDS_KEY]["xo.example.com"] == {server.MADE_KEY: 3}  # the other platform untouched
+    assert hub.records["user_alice"] == (4, own)
+    app._me_cache.clear()
+    puts = sum(c[0] == "put" for c in hub.calls)
+    assert _as(app, USER_KEY, "/me/spaces", method="GET")[0] == 200
+    assert sum(c[0] == "put" for c in hub.calls) == puts  # joined once only
+
+
+def test_a_join_that_would_not_fit_brings_only_the_count(hub_env, monkeypatch):
+    big = ["o/" + "p" * 90 + str(i) for i in range(40)]
+    hub = FakeHub()
+    hub.records = {"user_alice": (1, {"projects": big, server.MADE_KEY: 1}),
+                   "gh_583231": (1, {"projects": big[:1] + ["o/x" * 30 + str(i) for i in range(30)]})}
+    app = _app(_github(_alice(), "user_alice", "alice"), hub)
+    assert _as(app, USER_KEY, "/me/projects", method="GET")[0] == 200
+    doc = hub.records["gh_583231"][1]
+    assert len(doc["projects"]) == 31 and doc[server.JOINED_KEY] == ["user_alice"]
+    assert list(doc[server.CLOUDS_KEY].values()) == [{server.MADE_KEY: 1}]
+
+
+@pytest.mark.parametrize("status", ["unverified", "failed"])
+def test_a_github_account_clerk_did_not_verify_keeps_the_accounts_own_record(hub_env, status):
+    hub = FakeHub()
+    app = _app(_github(_alice(), "user_alice", "alice", status=status), hub)
+    assert _as(app, USER_KEY, "/me/projects", {"name": "o/b"})[0] == 200
+    assert set(hub.records) == {"user_alice"}
+
+
+def test_disconnecting_github_goes_back_to_the_accounts_own_record(hub_env, monkeypatch):
+    users, hub, now = _github(_alice(), "user_alice", "alice"), FakeHub(), [1000.0]
+    app = server.App(server.Config(), clerk=users, core=_Core(), hub=hub, clock=lambda: now[0],
+                     audit=lambda line: None)
+    assert _as(app, USER_KEY, "/me/projects", {"name": "o/b"})[0] == 200
+    users.users["user_alice"]["external_accounts"] = []
+    now[0] += server.RECORD_KEY_SECONDS - 1
+    assert _as(app, USER_KEY, "/me/projects", {"name": "o/c"})[0] == 200  # still the GitHub record
+    now[0] += 2
+    assert _as(app, USER_KEY, "/me/projects", {"name": "o/d"})[0] == 200
+    assert hub.records["gh_583231"][1]["projects"] == ["o/a", "o/b", "o/c"]
+    assert hub.records["user_alice"][1]["projects"] == ["o/a", "o/d"]
+
+
+def test_a_github_record_xo_did_not_write_is_refused_not_overwritten(hub_env):
+    hub = FakeHub()
+    hub.records = {"gh_583231": (3, {server.CLOUDS_KEY: {"dev.xo.example.com": ["not", "an", "object"]}})}
+    app = _app(_github(_alice(), "user_alice", "alice"), hub)
+    status, out = _as(app, USER_KEY, "/me/projects", {"name": "o/b"})
+    assert status == 409 and "not as xo wrote it" in out["error"]
+    assert hub.records["gh_583231"][0] == 3
+
+
+def test_a_share_lands_in_the_recipients_github_record(hub_env, no_floor):  # noqa: F811
+    hub = FakeHub()
+    users = _github(_Users({"user_alice": ("alice", {"projects": ["o/a"]}), "user_bob": ("bob", {})}),
+                    "user_bob", "bobgh", uid="77")
+    app = _app(users, hub)
+    assert _as(app, USER_KEY, "/me/share", {"item": "project:o/a", "to": "bob"})[0] == 200
+    assert [e["item"] for e in hub.records["gh_77"][1]["shared"]] == ["project:o/a"]
+    assert "user_bob" not in hub.records
+    assert [e["item"] for e in _as(app, BOB_KEY, "/me/shared", method="GET")[1]["data"]["shared"]] == ["project:o/a"]
+
+
+def test_the_view_never_shows_the_records_own_keys(hub_env, monkeypatch):
+    hub = FakeHub()
+    dev, _, _, _ = _servers(monkeypatch, hub)
+    status, out = _as(dev, USER_KEY, "/me", method="GET")
+    assert status == 200
+    shown = json.dumps(out)
+    assert server.CLOUDS_KEY not in shown and server.JOINED_KEY not in shown and "gh_583231" not in shown

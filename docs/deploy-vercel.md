@@ -357,8 +357,9 @@ Do not switch to production credentials until all of these hold:
    for key checks past 100,000 a month. TODO(suraj): choose one.
 
 3. **A cap on cloud spaces per account.** `XO_MAX_CLOUD_SPACES` (default 3) bounds the creates
-   sent through this server, per Clerk account (a person with several accounts gets it for each:
-   turn on Clerk's sign-up protections). Set it to the number you accept per account before sign-up opens.
+   sent through this server, per account: per GitHub account for those who connected one, else per
+   Clerk account (a person with several accounts gets it for each: turn on Clerk's sign-up
+   protections). Set it to the number you accept per account before sign-up opens.
    It cannot bound a user who calls XO's platform directly with the same key: ask XO whether its
    production platform limits spaces per account.
 
@@ -390,11 +391,13 @@ same repo a second time:
    (`XO_URL=https://xo-dev.quirq.dev`). People test against it with
    `xo login --url https://xo-dev.quirq.dev`.
 
-The two servers share the hub but never a record: Clerk user ids are unique across instances. A
-builder is a GitHub account, though, and the hub links each GitHub account to one xo user, the
-last one to sign in with it: a person who connects the same GitHub account on both instances moves
-that link (and the builder's display name) each time they switch, and a development username can
-take a second name on the hub for good. xo-dev's `XO_HUB_KEY` can act as any builder on the hub and
+A person who connected the same GitHub account on both instances is one xo user on both servers:
+their projects and invites are one record on the hub, named after that GitHub account (server.md,
+"One record per GitHub account"). Spaces and the cloud space count stay with the XO platform that
+made them, so spaces made on xo-dev show only there. Without GitHub, each Clerk account keeps its
+own record. The hub links each GitHub account to one xo user, the last one to sign in with it, so
+the builder's display name follows whichever server they used last, and a development username
+can take a second name on the hub for good. xo-dev's `XO_HUB_KEY` can act as any builder on the hub and
 read or rewrite any user's xo data there (cloud space counts included), production's too: protect
 it like the production one.
 

@@ -94,8 +94,10 @@ overrides it; `https://app.xo.builders/api/core/v1` keeps the old one.
   Creates now need Clerk and, with the hub on, the hub: an outage of either stops them, and a user
   whose xo data is already near 6KB gets a 422.
   **It caps only creates sent here.** XO's platform takes the same key directly, so a user who
-  calls it without xo is bounded only by XO's own limits. It is per Clerk account, not per person:
-  with open sign-up a person can make more accounts, so Clerk's sign-up protections (email
+  calls it without xo is bounded only by XO's own limits. With the hub on, Clerk accounts with the
+  same GitHub account connected share one count per XO platform ("One record per GitHub account"
+  below); otherwise it is per Clerk account, not per person: with open sign-up a person can make
+  more accounts, so Clerk's sign-up protections (email
   verification, bot protection) are the real bound. It trusts XO's 4xx to mean nothing was made.
 - **A budget for XO.** All requests passed on share `XO_CORE_PER_SECOND` (default 10 a second per
   process); past it the server answers 503 "The server is busy; try again shortly" without passing
@@ -309,8 +311,32 @@ that record instead. Everything else stays as described here, the limits include
   GitHub account it is a 409 whose `connect` is where to connect one (`XO_GITHUB_CONNECT_URL`, else
   Clerk's account page); a GitHub login the hub gave someone else is a 409 that says so. The
   answer's `token` is what that user's xo pushes to the hub with; it is never logged.
+- **One record per GitHub account.** A user whose Clerk account has a verified `oauth_github`
+  external account keeps their xo data in the record `gh_<GitHub account id>` (the numeric id
+  GitHub gave Clerk, never the login), not in their own. Every Clerk account with that GitHub
+  account, on this server or on another server on the same hub (a development server with its own
+  Clerk instance), reads and writes that one record, so they are one xo user: the same projects
+  and invites. Spaces and `cloud_spaces_made` belong to the XO platform that made them, so the
+  record keeps them per platform (`clouds`, by the host of `XO_CORE_API_URL`) and each server
+  shows only its own platform's spaces and counts against its own platform's cap; two accounts of
+  one GitHub account on one platform share one count.
+  - **Joining.** The first time a Clerk account reads the GitHub record, what it had on its own
+    (its own hub record, else xo's keys of its Clerk private metadata) is brought in once: projects
+    and invites it lacks, spaces under names it lacks (this server's platform), up to the usual
+    limits, and the counts added together, so joining never frees a space. If the result would
+    pass 6KB only the count comes along. The account's own record is never changed, and
+    `joined` in the record names the accounts brought in (at most 32).
+  - **Connecting, disconnecting, moving.** The server asks Clerk which record is the user's at
+    most once a minute per user, so a change of GitHub account counts within a minute. A user who
+    disconnects GitHub goes back to their own record as it was when they joined; whoever connects
+    that GitHub account next (only its owner can: Clerk verifies it with GitHub) gets its record.
+    An invite names its sender's Clerk account, so one sent through the other server shows its
+    sender as gone there.
+  - **Trust.** Any server with a hub key can already act as any builder and read any record, so a
+    development server's Clerk instance is trusted as much as production's: protect its keys the
+    same way.
 - **`/user-metadata`** (admin keys) shows `projects`, `spaces` and `shared` from the hub, as
-  stored, and refuses (422, nothing written) a PATCH naming any of them in `privateMetadata`, even
+  stored (for a GitHub user, their GitHub record as this server sees it), and refuses (422, nothing written) a PATCH naming any of them in `privateMetadata`, even
   when `$XO_EDITABLE_PRIVATE_KEYS` lists them: Clerk's copy is no longer read, so a change there
   would be lost without a word. Its other keys are read and written in Clerk as before.
 - The hub failing is a 502 ("The hub did not answer"), or a 503 when it refuses `XO_HUB_KEY` (also
