@@ -322,7 +322,8 @@ that record instead. Everything else stays as described here, the limits include
   and invites. Spaces and `cloud_spaces_made` belong to the XO platform that made them, so the
   record keeps them per platform (`clouds`, by the host of `XO_CORE_API_URL`) and each server
   shows only its own platform's spaces and counts against its own platform's cap; two accounts of
-  one GitHub account on one platform share one count. The platform's name is `XO_PLATFORM`, else
+  one GitHub account on one platform share one count for the creates made while it was connected
+  (one made while disconnected counts only in that account's own record). The platform's name is `XO_PLATFORM`, else
   the host of `XO_CORE_API_URL`: set `XO_PLATFORM` before moving `XO_CORE_API_URL` to another host
   of the same platform, or its spaces stop showing and its counts start again.
   - **Joining.** The first time a Clerk account reads the GitHub record, what it had on its own
@@ -332,6 +333,10 @@ that record instead. Everything else stays as described here, the limits include
     in the account's own record too (above). If the result would
     pass 6KB only the count comes along. The account's own record is never changed, and
     `joined` in the record names the accounts brought in (at most 32).
+  - **Once per account.** An account is joined once: what it adds or makes while GitHub is
+    disconnected stays in its own record, and after it reconnects those projects and spaces are
+    not shown (the spaces still exist on XO and still count). To give an account more spaces,
+    lower `cloud_spaces_made` in both its own record and its GitHub record (`clouds.<platform>`).
   - **Connecting, disconnecting, moving.** The server asks Clerk which record is the user's at
     most once a minute per user, so a change of GitHub account counts within a minute. A user who
     disconnects GitHub goes back to their own record as it was when they joined; whoever connects

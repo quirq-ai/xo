@@ -306,10 +306,11 @@ class Config:
         self.core_url = _upstream(CORE_ENV, os.environ.get(CORE_ENV) or DEFAULT_CORE_URL)
         # The name a GitHub user's hub record keeps this platform's spaces and count under (GH_RECORD).
         # Set it to keep that name when XO_CORE_API_URL moves to another host of the same platform.
-        self.platform = (os.environ.get(PLATFORM_ENV, "").strip()
-                         or urllib.parse.urlsplit(self.core_url).hostname or "").lower()
-        if not PLATFORM.fullmatch(self.platform):
+        platform = os.environ.get(PLATFORM_ENV, "").strip().lower()
+        if platform and not PLATFORM.fullmatch(platform):
             raise XoError(f"{PLATFORM_ENV} must be a name of letters, digits, dots and dashes")
+        host = (urllib.parse.urlsplit(self.core_url).hostname or "").lower()
+        self.platform = platform or (host if PLATFORM.fullmatch(host) else "xo")
         self.admin_ids = _list_env("XO_ADMIN_KEY_IDS")
         self.editable = {"publicMetadata": _list_env("XO_EDITABLE_PUBLIC_KEYS"),
                          "privateMetadata": _list_env("XO_EDITABLE_PRIVATE_KEYS")}
@@ -1766,6 +1767,7 @@ class App:
         and the keys written."""
         wrote, first, outcome, value, private = False, None, None, {}, {}
         started = time.monotonic()
+        record = record or self._record_key(subject, who)  # once, so every retry writes the same record
         for attempt in range(PROJECT_TRIES + 1):
             version, name, doc, private = self._record(subject, who, name=record)
             first = private if first is None else first
