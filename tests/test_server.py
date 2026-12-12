@@ -73,6 +73,7 @@ class FakeClerk:
         self.minted: list[dict] = []
         self.user_keys: list = []  # GET /v1/api_keys?subject=: the keys the user already has
         self.secrets: dict[str, object] = {}  # key id -> what GET /v1/api_keys/{id}/secret answers
+        self.revoked_ids: list[str] = []  # POST /v1/api_keys/{id}/revoke: the keys revoked
 
 
 @pytest.fixture
@@ -161,7 +162,12 @@ def clerk(monkeypatch):
                     return state.mint_answer
                 secret = "ak_" + "minted_for_" + body["subject"]
                 return 200, {"id": "ak_new_1", "subject": body["subject"], "name": body["name"], "secret": secret,
-                             "claims": None, "revoked": False, "expired": False}
+                             "claims": body.get("claims"), "scopes": body.get("scopes", []),
+                             "description": body.get("description"), "created_at": 1765000000000,
+                             "revoked": False, "expired": False}
+            if self.command == "POST" and self.path.startswith("/v1/api_keys/") and self.path.endswith("/revoke"):
+                state.revoked_ids.append(self.path.split("/")[3])
+                return 200, {"id": self.path.split("/")[3], "revoked": True}
             if self.command == "GET" and self.path.startswith("/v1/api_keys?"):
                 return 200, {"data": state.user_keys, "total_count": len(state.user_keys)}
             if self.command == "GET" and self.path.startswith("/v1/api_keys/") and self.path.endswith("/secret"):
@@ -2913,3 +2919,177 @@ def test_a_frontend_url_with_more_than_the_host_turns_browser_login_off(clerk, m
 def test_a_key_name_clerk_would_refuse_is_refused_first(browser_on, xo_server, name):
     assert call(xo_server, "POST", "/login/browser", body=LOGIN | {"name": name})[0] == 400
     assert browser_on.fapi == []
+
+
+# Inference keys: GET /inference, GET /inference/config and POST /inference/keys.
+INFERENCE_API = "https://inference.example.test"
+INFERENCE_REDIRECT = "https://xo.example.test/inference"
+SIGN_IN = {"code": "code_1", "verifier": VERIFIER}
+
+
+@pytest.fixture
+def inference_on(browser_on, monkeypatch):
+    monkeypatch.setenv("XO_INFERENCE_URL", INFERENCE_API)
+    monkeypatch.setenv("XO_INFERENCE_REDIRECT", INFERENCE_REDIRECT)
+    monkeypatch.setenv("XO_INFERENCE_MODEL", "test-model")
+    browser_on.redirect_uris.add(INFERENCE_REDIRECT)
+    return browser_on
+
+
+def inference_key(key_id: str, subject: str = "user_alice", **extra) -> dict:
+    return {"id": key_id, "subject": subject, "name": "key " + key_id, "description": server.INFERENCE_KEY_NOTE,
+            "scopes": ["inference"], "claims": {"plan": "free"}, "revoked": False, "expired": False,
+            "created_at": time.time() * 1000 - 3 * 86_400_000, **extra}
+
+
+def test_inference_keys_are_off_unless_set_up(browser_on, xo_server):
+    assert call(xo_server, "GET", "/inference/config")[0] == 404
+    assert call(xo_server, "POST", "/inference/keys", body=SIGN_IN)[0] == 404
+    assert browser_on.fapi == [] and browser_on.calls == []
+
+
+@pytest.mark.parametrize("env, why", [
+    ({"XO_INFERENCE_URL": INFERENCE_API}, "XO_INFERENCE_REDIRECT is not set"),
+    ({"XO_INFERENCE_REDIRECT": INFERENCE_REDIRECT}, "XO_INFERENCE_URL is not set"),
+    ({"XO_INFERENCE_URL": "http://inference.example.test", "XO_INFERENCE_REDIRECT": INFERENCE_REDIRECT}, "https"),
+    ({"XO_INFERENCE_URL": INFERENCE_API, "XO_INFERENCE_REDIRECT": "https://xo.example.test/elsewhere"}, "/inference"),
+    ({"XO_INFERENCE_URL": INFERENCE_API, "XO_INFERENCE_REDIRECT": INFERENCE_REDIRECT,
+      "XO_INFERENCE_MODEL": "a model"}, "not a model name")])
+def test_a_bad_inference_setting_turns_it_off_and_says_why(browser_on, monkeypatch, capsys, env, why):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert server.Config().inference is None
+    assert why in capsys.readouterr().err
+
+
+def test_inference_keys_need_browser_login(clerk, monkeypatch, capsys):
+    monkeypatch.setenv("XO_INFERENCE_URL", INFERENCE_API)
+    monkeypatch.setenv("XO_INFERENCE_REDIRECT", INFERENCE_REDIRECT)
+    assert server.Config().inference is None and "browser login is off" in capsys.readouterr().err
+
+
+def test_the_inference_page_is_served_with_a_strict_policy(xo_server):
+    import base64
+    import hashlib
+    from xo import inference_page
+    with urllib.request.urlopen(xo_server.url + "/inference", timeout=5) as resp:
+        page, headers = resp.read().decode(), resp.headers
+    assert headers["Content-Type"] == "text/html; charset=utf-8" and headers["Cache-Control"] == "no-store"
+    csp = headers["Content-Security-Policy"]
+    for rule in ("default-src 'none'", "connect-src 'self'", "frame-ancestors 'none'", "base-uri 'none'",
+                 "form-action 'none'"):
+        assert rule in csp, rule
+    assert headers["Referrer-Policy"] == "no-referrer"
+    for part in (inference_page.SCRIPT, inference_page.STYLE):
+        assert part in page
+        assert base64.b64encode(hashlib.sha256(part.encode()).digest()).decode() in csp
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "Function(",
+                 "localStorage"):
+        assert sink not in inference_page.SCRIPT, sink
+    assert "http" not in inference_page.SCRIPT  # every address comes from /inference/config
+    assert xo_server.app.status()["activity"] == []  # the page is not counted, like the status page
+
+
+def test_inference_config_says_where_to_sign_in(inference_on, xo_server):
+    status, body = call(xo_server, "GET", "/inference/config")
+    assert status == 200 and body["data"] == {
+        "authorize": os.environ["CLERK_API_URL"] + "/oauth/authorize", "clientId": CLIENT_ID,
+        "scope": "openid profile email", "redirect": INFERENCE_REDIRECT, "api": INFERENCE_API,
+        "model": "test-model", "maxKeys": 5}
+    assert inference_on.fapi == [] and inference_on.calls == []
+
+
+def test_making_an_inference_key(inference_on, xo_server):
+    status, body = call(xo_server, "POST", "/inference/keys", body=SIGN_IN | {"name": "my app"})
+    assert status == 200 and body["data"]["key"] == MINTED and body["data"]["plan"] == "free"
+    assert body["data"]["keys"] == [{"id": "ak_new_1", "name": "my app", "createdAt": 1765000000000}]
+    assert inference_on.fapi[0]["form"]["redirect_uri"] == INFERENCE_REDIRECT
+    # Only the inference scope and a plan claim: never an admin key, never one xo's own routes take.
+    assert inference_on.minted == [{"name": "my app", "subject": "user_alice", "description": server.INFERENCE_KEY_NOTE,
+                                    "scopes": ["inference"], "claims": {"plan": "free"}}]
+    assert audits(xo_server)[-1] | {"time": None} == {"time": None, "method": "POST", "route": "/inference/keys",
+                                                      "keyId": "ak_new_1", "caller": None, "target": "user_alice",
+                                                      "outcome": 200, "action": "create"}
+    assert MINTED not in json.dumps(xo_server.app.status())
+    # The code works once.
+    assert call(xo_server, "POST", "/inference/keys", body=SIGN_IN | {"name": "again"})[0] == 401
+    assert len(inference_on.minted) == 1
+
+
+def test_a_plan_in_public_metadata_goes_into_the_claim(inference_on, xo_server, monkeypatch):
+    monkeypatch.setitem(USERS["user_alice"], "public_metadata", {"plan": "pro"})
+    assert call(xo_server, "POST", "/inference/keys", body=SIGN_IN | {"name": "my app"})[0] == 200
+    assert inference_on.minted[0]["claims"] == {"plan": "pro"}
+
+
+def test_a_plan_that_is_not_a_plan_name_is_the_default(inference_on, xo_server, monkeypatch):
+    monkeypatch.setitem(USERS["user_alice"], "public_metadata", {"plan": {"tier": "pro"}})
+    assert call(xo_server, "POST", "/inference/keys", body=SIGN_IN | {"name": "my app"})[0] == 200
+    assert inference_on.minted[0]["claims"] == {"plan": "free"}
+
+
+def test_listing_shows_only_the_users_live_inference_keys(inference_on, xo_server):
+    login = {"id": "ak_login", "subject": "user_alice", "description": server.LOGIN_KEY_NOTE, "scopes": [],
+             "revoked": False, "expired": False}
+    inference_on.user_keys = [inference_key("ak_live"), inference_key("ak_gone", revoked=True),
+                              inference_key("ak_old", expired=True), login,
+                              inference_key("ak_noscope", scopes=[]), inference_key("ak_bob", subject="user_bob")]
+    status, body = call(xo_server, "POST", "/inference/keys", body=SIGN_IN)
+    assert status == 200 and [k["id"] for k in body["data"]["keys"]] == ["ak_live"]
+    assert body["data"]["key"] is None and set(body["data"]["keys"][0]) == {"id", "name", "createdAt"}
+    assert inference_on.minted == [] and audits(xo_server)[-1]["action"] == "list"
+
+
+def test_revoking_ones_own_inference_key(inference_on, xo_server):
+    inference_on.user_keys = [inference_key("ak_live"), inference_key("ak_other")]
+    status, body = call(xo_server, "POST", "/inference/keys", body=SIGN_IN | {"revoke": "ak_live"})
+    assert status == 200 and body["data"]["revoked"] == "ak_live"
+    assert [k["id"] for k in body["data"]["keys"]] == ["ak_other"] and inference_on.revoked_ids == ["ak_live"]
+    assert audits(xo_server)[-1]["keyId"] == "ak_live" and audits(xo_server)[-1]["action"] == "revoke"
+
+
+@pytest.mark.parametrize("target", ["ak_login", "ak_bob", "ak_nothere"])
+def test_only_ones_own_inference_keys_can_be_revoked(inference_on, xo_server, target):
+    inference_on.user_keys = [inference_key("ak_live"), inference_key("ak_bob", subject="user_bob"),
+                              {"id": "ak_login", "subject": "user_alice", "description": server.LOGIN_KEY_NOTE,
+                               "revoked": False, "expired": False}]
+    status, body = call(xo_server, "POST", "/inference/keys", body=SIGN_IN | {"revoke": target})
+    assert status == 404 and inference_on.revoked_ids == [] and [k["id"] for k in body["data"]["keys"]] == ["ak_live"]
+
+
+def test_an_account_has_at_most_five_live_inference_keys(inference_on, xo_server):
+    inference_on.user_keys = [inference_key(f"ak_k{i}") for i in range(5)]
+    status, body = call(xo_server, "POST", "/inference/keys", body=SIGN_IN | {"name": "one more"})
+    assert status == 409 and "revoke one" in body["error"] and inference_on.minted == []
+    assert len(body["data"]["keys"]) == 5
+
+
+def test_an_account_makes_at_most_ten_inference_keys_a_day(inference_on, xo_server):
+    now = time.time() * 1000
+    inference_on.user_keys = [inference_key(f"ak_k{i}", revoked=True, created_at=now - 1000) for i in range(10)]
+    status, body = call(xo_server, "POST", "/inference/keys", body=SIGN_IN | {"name": "one more"})
+    assert status == 429 and "tomorrow" in body["error"] and inference_on.minted == []
+
+
+@pytest.mark.parametrize("change, status", [
+    ({"code": ""}, 400), ({"verifier": "v" * 42}, 400), ({"name": " lead"}, 400), ({"name": 5}, 400),
+    ({"revoke": "user_alice"}, 400), ({"revoke": "ak_../x"}, 400), ({"name": "my app", "revoke": "ak_1"}, 422),
+    ({"redirect": INFERENCE_REDIRECT}, 422), ({"extra": 1}, 422)])
+def test_inference_keys_refuses_bad_bodies_before_calling_clerk(inference_on, xo_server, change, status):
+    assert call(xo_server, "POST", "/inference/keys", body=SIGN_IN | change)[0] == status
+    assert inference_on.fapi == [] and inference_on.calls == []
+    assert call(xo_server, "GET", "/inference/keys")[0] == 405
+
+
+def test_an_inference_key_is_refused_by_xos_own_routes(xo_server, clerk, monkeypatch):
+    token = "ak_" + "inference_secret_never_printed"
+    monkeypatch.setitem(KEYS, token, {"id": "ak_inf", "subject": "user_alice", "claims": {"plan": "free"},
+                                      "scopes": ["inference"], "revoked": False, "expired": False})
+    status, body = call(xo_server, "GET", "/me", key=token)
+    assert status == 403 and "inference API only" in body["error"]
+
+
+def test_inference_routes_show_on_the_status_page_by_name(inference_on, xo_server):
+    call(xo_server, "GET", "/inference/config")
+    call(xo_server, "POST", "/inference/keys", body=SIGN_IN)
+    assert [a["route"] for a in xo_server.app.status()["activity"]] == ["/inference/keys", "/inference/config"]
