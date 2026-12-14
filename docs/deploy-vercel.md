@@ -301,6 +301,28 @@ same Clerk sign-in ([server.md](server.md), "Signing in to the hub's website").
 
 To turn it off, delete the variable and redeploy: the button goes away and the route answers 404.
 
+## 9. Inference keys (off until you turn it on)
+
+With browser login on (section 6), `https://xo.quirq.dev/inference` lets people sign in and make
+keys for the inference API ([server.md](server.md), "Inference keys").
+
+1. In the Clerk OAuth application from section 6, in **Redirect URIs**, add
+   `https://xo.quirq.dev/inference` exactly as written, next to the others.
+2. Check that the inference gateway uses this same Clerk instance and asks for the `inference`
+   scope, and that its address is https and reachable from the internet.
+3. In **Settings → Environment Variables**, for Production, add `XO_INFERENCE_URL` (the gateway's
+   base URL, with no `/v1`), `XO_INFERENCE_REDIRECT` = `https://xo.quirq.dev/inference` and,
+   if you like, `XO_INFERENCE_MODEL` (the model the examples name). Redeploy.
+4. `curl -s https://xo.quirq.dev/inference/config` now answers 200. If it answers 404, **Logs**
+   have a line starting `xo serve: inference keys are off:` that says why.
+5. Open the page, sign in, make a key and call the gateway with it as the page shows; then revoke
+   it there. The gateway may accept a revoked key until its cache of Clerk's answer expires.
+
+To turn it off, delete `XO_INFERENCE_URL` and `XO_INFERENCE_REDIRECT` and redeploy: the page says
+inference keys are not set up, and the routes answer 404. Keys already made keep working at the
+gateway until revoked; revoke them in the Clerk dashboard (their description is `made on xo for the
+inference API`).
+
 ## What is and is not protected on Vercel
 
 | Protected | How |

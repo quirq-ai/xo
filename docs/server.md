@@ -28,6 +28,9 @@ xo create space ────┘                      └── /api/core/v1/... 
 | GET | `/login` | anyone | `{"browser": null}`, or where `xo login` signs in: Clerk's `/oauth/authorize` address, the public client id, the scope, the three loopback redirect URLs and how long a new key works; no Clerk call. Set by the two browser login settings below. With hub sign-in on, also `"hub": {"redirect"}`: the hub website's callback |
 | POST | `/login/browser` | anyone (no key) | `{"code", "verifier", "redirect", "name"?}` from a browser sign-in: see "Browser login" below; answers `{"key", "days", "reused"}`. 404 while browser login is off |
 | POST | `/login/hub` | the hub (`XO_HUB_KEY`) | `{"code", "verifier", "redirect"}` from a sign-in the hub's website started: see "Signing in to the hub's website" below; answers `{"subject", "agent"}`. 404 while hub sign-in is off |
+| GET | `/inference` | anyone | the inference key page: sign in with xo and make, list or revoke keys for the inference API; see "Inference keys" below. A static page, not counted on the status page |
+| GET | `/inference/config` | anyone | what that page needs: Clerk's `/oauth/authorize`, the public client id, the scope, the page's redirect URL, the API's address, the model the examples name and `maxKeys`; no Clerk call. 404 while inference keys are off |
+| POST | `/inference/keys` | anyone (no key) | `{"code", "verifier"}` from a sign-in the page started, plus `"name"` to make a key or `"revoke"` (a key id) to revoke one; answers `{"key", "revoked", "plan", "keys"}`. 404 while inference keys are off |
 | GET | `/me` | any user key | `id`, `username`, `firstName`, `lastName`, `imageUrl`, `createdAt`, `email` (primary), `publicMetadata`, `privateMetadata`: the key's own user only, with secret-looking values masked |
 | GET | `/me/projects` | any user key | `projects`: the list in the key's own private metadata (`[]` when there is none) |
 | POST | `/me/projects` | any user key | adds `{"name": "..."}` to that list and answers the new list; see "Projects" below |
@@ -170,6 +173,34 @@ and by Clerk, and the hub shows the button only while `GET /login` offers its ca
 in this order: add the redirect URL to the Clerk OAuth application, then set
 `XO_HUB_LOGIN_REDIRECT` and redeploy. Deleting the setting and redeploying hides the button again.
 
+## Inference keys
+
+`/inference` is a page where anyone with an xo account makes keys for an inference API: an
+OpenAI-compatible gateway, outside this repo, that accepts this Clerk instance's API keys when
+they carry the `inference` scope. It is off until `XO_INFERENCE_URL` and `XO_INFERENCE_REDIRECT`
+are set, and needs browser login on.
+
+1. The page makes a random state and a verifier, keeps them in the tab's sessionStorage, and sends
+   the browser to Clerk's `/oauth/authorize` (from `GET /inference/config`) with the page itself,
+   `XO_INFERENCE_REDIRECT`, as the redirect.
+2. Clerk sends the browser back with a code. The page takes it out of the address bar at once,
+   checks the state, and sends `POST /inference/keys` `{"code", "verifier"}`, with `"name"` to
+   make a key or `"revoke"` to revoke one. Every change is a fresh sign-in (a code works once), so
+   the server keeps no session; when the visitor is already signed in to Clerk it takes a moment.
+3. The server swaps the code as browser login does, then lists the user's inference keys: their
+   own keys with the description `made on xo for the inference API` and the `inference` scope,
+   not revoked or expired. It answers only each key's id, name and when it was made.
+4. A new key has the scope `inference`, the claim `{"plan"}` (the user's public metadata `plan`
+   when it is a plan name, else `free`; the gateway treats a plan it does not know as its default)
+   and no expiry. Its secret is in that one answer, shown once on the page and kept nowhere; the
+   audit line has its id, never the secret. An account has at most 5 live inference keys (409)
+   and makes at most 10 a day, revoked ones too (429). Only the user's own inference keys can be
+   revoked (404 otherwise).
+
+xo's own routes refuse a key with the `inference` scope (403), and the gateway refuses a key
+without it, so an inference key is never an xo key and `xo login`'s keys never reach the gateway.
+XO's platform checks keys itself, so this server cannot make it refuse inference keys.
+
 ## The status page
 
 `/` shows whether the server answers, how many requests and `/healthz` pings it has served, how
@@ -238,6 +269,9 @@ Environment only, so the secret never lands in shell history or the process list
 | `XO_CORE_API_URL` | no | where `/api/core/v1` goes; default the `xo` address in `src/xo/services.json` (`https://dev.xo.builders`) plus `/api/core/v1`; https only. `/config` reports it as `xo.url` |
 | `XO_OAUTH_CLIENT_ID` | for browser login | the client id of the Clerk OAuth application `xo login` signs in with (public, not a secret) |
 | `XO_CLERK_FRONTEND_URL` | for browser login | that Clerk instance's Frontend API URL, https only. Browser login is on only when both are set; a missing or bad one turns it off with a line on stderr, never the server |
+| `XO_INFERENCE_URL` | for inference keys | the inference API's base URL (https), shown in the page's examples. Public: it is what people call with their key |
+| `XO_INFERENCE_REDIRECT` | for inference keys | this server's page, such as `https://xo.quirq.dev/inference`, set once it is a redirect URL of the Clerk OAuth application. Inference keys are on only when both are set and browser login is on; a missing or bad one turns them off with a line on stderr, never the server |
+| `XO_INFERENCE_MODEL` | no | the model the page's examples name; unset, they say `MODEL_NAME` |
 | `XO_HUB_URL` | for the hub | the quirq hub, `https://hub.quirq.dev`, https only. With `XO_HUB_KEY`, xo's data lives there; see "The hub" below. One without the other stops the server |
 | `XO_HUB_KEY` | for the hub | the hub's `SPACEHUB_XO_KEY`, or for a second server (such as xo-dev) its own key in the hub's `SPACEHUB_XO_EXTRA_KEYS`; never printed or logged |
 | `XO_HUB_LOGIN_REDIRECT` | for hub sign-in | `https://hub.quirq.dev/-/login/xo/callback` (`XO_HUB_URL` plus `/-/login/xo/callback`, nothing else), set once it is a redirect URL of the Clerk OAuth application. Needs browser login and the hub on; a missing setting or a bad value turns hub sign-in off with a line on stderr, never the server |

@@ -126,7 +126,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from xo import __version__, names, services, status_page
+from xo import __version__, inference_page, names, services, status_page
 from xo.client import LOCAL_HOSTS, XoError, redact
 
 SECRET_ENV = "CLERK_SECRET_KEY"
@@ -226,7 +226,7 @@ ACTIVITY_KEPT = 100  # recent requests the status page lists, per process
 # amount of other traffic hides one, and each heals by itself once it is older than that.
 DEGRADED_SECONDS = 300
 DEGRADED_KEPT = 1000  # times remembered of each kind; enough to count five minutes of real traffic
-_CLERK_ROUTES = ("/login/browser", "/login/hub", "/me", "/me/projects", "/me/projects/connect", "/me/spaces", "/me/spaces/connect", "/me/spaces/{name}",
+_CLERK_ROUTES = ("/login/browser", "/login/hub", "/inference/keys", "/me", "/me/projects", "/me/projects/connect", "/me/spaces", "/me/spaces/connect", "/me/spaces/{name}",
                  "/me/spaces/{name}/projects", "/me/share", "/me/shared", "/me/shared/accept", "/me/shared/reject",
                  "/me/hub", "/user-metadata/{userId}")
 # Browser login (`xo login`): Clerk's sign-in sends the browser back to the CLI on one of these
@@ -249,6 +249,23 @@ LOGIN_KEY_NOTE = "made by xo login in a browser"  # the description of the keys 
 LOGIN_KEY_MIN_DAYS = 7
 LOGIN_KEYS_PER_DAY = 5  # new keys browser login makes one account in a day (Clerk bills each one)
 LOGIN_PER_SECOND = 2  # browser logins swapped at once for the whole process
+# Inference keys (/inference): a page where a signed-in user makes, lists and revokes Clerk API keys
+# for an inference API, a gateway outside this repo that accepts this instance's keys that carry
+# INFERENCE_SCOPE. Off unless XO_INFERENCE_URL and XO_INFERENCE_REDIRECT are set and browser login is on.
+INFERENCE_URL_ENV = "XO_INFERENCE_URL"  # the gateway's base URL, shown in the page's examples
+INFERENCE_REDIRECT_ENV = "XO_INFERENCE_REDIRECT"  # this server's /inference page, a redirect URL of the OAuth app
+INFERENCE_MODEL_ENV = "XO_INFERENCE_MODEL"  # the model the examples name (optional)
+INFERENCE_SCOPE = "inference"  # what the gateway asks of a key; xo's own routes refuse a key that has it
+INFERENCE_KEY_NOTE = "made on xo for the inference API"  # the description of the keys /inference makes
+INFERENCE_PLAN_KEY = "plan"  # the public metadata a key's `plan` claim is copied from when it is made
+# TODO(suraj): "plan" is shared with anything else that reads public metadata `plan`; rename if they differ.
+DEFAULT_INFERENCE_PLAN = "free"
+INFERENCE_PLAN = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+INFERENCE_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
+KEY_ID = re.compile(r"ak_[A-Za-z0-9_]{1,64}")
+# TODO(suraj): 5 live keys and 10 made a day per account are guesses at safe defaults for open sign-up.
+MAX_INFERENCE_KEYS = 5
+INFERENCE_KEYS_PER_DAY = 10  # revoked ones count too (Clerk bills each one)
 # The creates `xo create space NAME KIND` may record: the core routes that make a space.
 SPACE_KINDS = names.SPACE_KINDS
 _PROCESS_STARTED = time.time()  # when this process (on Vercel, this instance) loaded the server
@@ -322,6 +339,7 @@ class Config:
         # TODO(suraj): 3 cloud spaces per account is a guess at a safe default for open sign-up.
         self.max_cloud_spaces = _int_env("XO_MAX_CLOUD_SPACES", 3)
         self.oauth_client_id, self.frontend_url = _browser_login()
+        self.inference = _inference(self.oauth_client_id)
         hub_url = os.environ.get(HUB_URL_ENV, "").strip()
         self.hub_key = os.environ.get(HUB_KEY_ENV, "").strip() or None
         if bool(hub_url) != bool(self.hub_key):
@@ -600,6 +618,18 @@ class Clerk:
         return self._call("POST", "/api_keys", {
             "name": name, "subject": user_id, "description": LOGIN_KEY_NOTE,
             "seconds_until_expiration": LOGIN_KEY_DAYS * 86400})
+
+
+    def create_inference_key(self, user_id: str, name: str, plan: str) -> dict:
+        """A new inference API key for this user: only INFERENCE_SCOPE and a `plan` claim (so never an
+        admin key, and never one xo's own routes take); its secret is in this answer only."""
+        return self._call("POST", "/api_keys", {
+            "name": name, "subject": user_id, "description": INFERENCE_KEY_NOTE,
+            "scopes": [INFERENCE_SCOPE], "claims": {"plan": plan}})
+
+    def revoke_key(self, key_id: str) -> dict:
+        return self._call("POST", "/api_keys/" + urllib.parse.quote(key_id, safe="") + "/revoke",
+                          {"revocation_reason": "revoked by its owner on xo"})
 
 
 class HubError(Exception):
@@ -1140,6 +1170,8 @@ class App:
             raise _Reply(401, "Invalid API key")
         if not str(key.get("subject", "")).startswith("user_"):
             raise _Reply(401, "API key is not tied to a user")
+        if isinstance(key.get("scopes"), list) and INFERENCE_SCOPE in key["scopes"]:
+            raise _Reply(403, "This key is for the inference API only; use your xo key here")
         return key, token
 
     def _admin(self, key: dict) -> bool:
@@ -1205,6 +1237,14 @@ class App:
             if method not in ("GET", "HEAD"):
                 raise _Reply(405, "Method not allowed")
             return {"browser": self._browser(), **({"hub": {"redirect": self.cfg.hub_login}} if self.cfg.hub_login else {})}
+        if path == "/inference/config":
+            if method not in ("GET", "HEAD"):
+                raise _Reply(405, "Method not allowed")
+            return self._inference_config()
+        if path == "/inference/keys":
+            if method != "POST":
+                raise _Reply(405, "Method not allowed")
+            return self._inference_keys(body)
         if path == "/login/browser":
             if method != "POST":
                 raise _Reply(405, "Method not allowed")
@@ -1391,7 +1431,8 @@ class App:
                       flush=True)
                 reply = _Reply(502, "Browser login is not set up right on this server; log in with an API key "
                                     "(xo login --key)" if cli else "Sign-in with xo is not set up right; sign in "
-                                    "from the terminal for now", e.seen)
+                                    "from the terminal for now" if route == "/login/hub" else
+                               "Sign-in with xo is not set up right on this server", e.seen)
             elif e.status in (400, 401):  # invalid_grant: expired, used, or not this verifier
                 reply = _Reply(401, "The sign-in did not work (it expired or was already used); "
                                     + ("run xo login again" if cli else "sign in again"), e.seen)
@@ -1433,6 +1474,112 @@ class App:
         made = self._agent_for(user_id, self._user(user_id, who), who)
         self.audit(**who, outcome=200)  # never the token
         return {"subject": user_id, "agent": made["agent"]}
+
+    def _inference_config(self) -> dict:
+        """What the inference page needs: Clerk's sign-in, the public client id, and the API's address."""
+        inf = self.cfg.inference
+        if not inf:
+            raise _Reply(404, "Inference keys are not set up on this server")
+        return {"authorize": self.cfg.frontend_url + "/oauth/authorize", "clientId": self.cfg.oauth_client_id,
+                "scope": LOGIN_SCOPE, "redirect": inf["redirect"], "api": inf["api"], "model": inf["model"],
+                "maxKeys": MAX_INFERENCE_KEYS}
+
+    def _inference_keys(self, body: bytes | None) -> dict:
+        """List, make or revoke the signed-in user's inference keys. Every call is a fresh sign-in (a
+        code works once), so nothing here keeps a session. The answer is the user's live inference
+        keys, without secrets, and a new key's secret once: never logged or audited."""
+        inf = self.cfg.inference
+        if not inf:
+            raise _Reply(404, "Inference keys are not set up on this server")
+        try:
+            data = json.loads(body or b"")
+        except (ValueError, RecursionError):
+            raise _Reply(422, "Body is not JSON") from None
+        if not isinstance(data, dict) or set(data) - {"code", "verifier", "name", "revoke"} or (
+                "name" in data and "revoke" in data):
+            raise _Reply(422, 'Body must be {"code", "verifier"} and at most one of "name" or "revoke"')
+        code, verifier, name, revoke = data.get("code"), data.get("verifier"), data.get("name"), data.get("revoke")
+        if not (isinstance(code, str) and LOGIN_CODE.fullmatch(code)):
+            raise _Reply(400, "code must be the code Clerk's sign-in gave")
+        if not (isinstance(verifier, str) and LOGIN_VERIFIER.fullmatch(verifier)):
+            raise _Reply(400, "verifier must be 43 to 128 letters, digits and . _ ~ -")
+        if "name" in data and not (isinstance(name, str) and LOGIN_NAME.fullmatch(name)):
+            raise _Reply(400, "name must be 3 to 40 letters, digits, spaces and . _ -, starting with a letter or "
+                              "digit and not ending in a space")
+        if "revoke" in data and not (isinstance(revoke, str) and KEY_ID.fullmatch(revoke)):
+            raise _Reply(400, "revoke must be the id of one of your keys")
+        user_id = self._signed_in(code, verifier, inf["redirect"], "/inference/keys")
+        who = {"method": "POST", "route": "/inference/keys", "keyId": None, "caller": None, "target": user_id}
+        try:
+            keys = [k for k in self.clerk.user_keys(user_id) if isinstance(k, dict) and isinstance(k.get("id"), str)
+                    and k.get("subject") == user_id and k.get("description") == INFERENCE_KEY_NOTE
+                    and isinstance(k.get("scopes"), list) and INFERENCE_SCOPE in k["scopes"]]
+        except ClerkError as e:
+            reply = _clerk_failure(e)
+            self.audit(**who, outcome=reply.status, clerk=e.seen)
+            raise reply from None
+        live = [k for k in keys if k.get("revoked") is False and k.get("expired") is False]
+        plan = self._inference_plan(user_id, who) if "name" in data else None
+        out = {"key": None, "revoked": None, "plan": plan, "keys": live}
+        if "revoke" in data:
+            if revoke not in {k["id"] for k in live}:
+                self.audit(**who, outcome=404, action="revoke")
+                raise _Reply(404, "No such key of yours", extra={"data": self._inference_list(out, user_id, who)})
+            try:
+                self.clerk.revoke_key(revoke)
+            except ClerkError as e:
+                reply = _clerk_failure(e)
+                self.audit(**(who | {"keyId": revoke}), outcome=reply.status, action="revoke", clerk=e.seen)
+                raise reply from None
+            self.audit(**(who | {"keyId": revoke}), outcome=200, action="revoke")
+            out["revoked"], out["keys"] = revoke, [k for k in live if k["id"] != revoke]
+        elif "name" in data:
+            since = time.time() * 1000 - 86_400_000
+            today = sum(1 for k in keys if _number(k.get("created_at")) > since)
+            if len(live) >= MAX_INFERENCE_KEYS or today >= INFERENCE_KEYS_PER_DAY:
+                full = len(live) >= MAX_INFERENCE_KEYS
+                self.audit(**who, outcome=409 if full else 429, action="create")
+                raise _Reply(409 if full else 429,
+                             f"You have {len(live)} keys, the most you can have at once; revoke one first" if full
+                             else f"You made {today} keys in the last day, the most you can make; revoked ones count "
+                                  "too. Try again tomorrow", extra={"data": self._inference_list(out, user_id, who)})
+            try:
+                made = self.clerk.create_inference_key(user_id, name, plan)
+            except ClerkError as e:
+                if 400 <= e.status < 500 and e.status not in (401, 429):
+                    print(f"xo serve: Clerk would not make an inference key ({e.status}"
+                          f"{f', {e.code}' if e.code else ''}); check that API keys are turned on for this Clerk "
+                          "instance", file=sys.stderr, flush=True)
+                    reply = _Reply(502, "Clerk would not make an API key for this account", e.seen)
+                else:
+                    reply = _clerk_failure(e)
+                self.audit(**who, outcome=reply.status, action="create", clerk=e.seen)
+                raise reply from None
+            secret, key_id = made.get("secret"), made.get("id")
+            if not (isinstance(secret, str) and API_KEY.fullmatch(secret)) or made.get("subject") != user_id \
+                    or not isinstance(key_id, str):
+                self.audit(**who, outcome=502, action="create", clerk="no key")
+                raise _Reply(502, "Clerk did not answer with a key for this user", "no key")
+            self.audit(**(who | {"keyId": key_id}), outcome=200, action="create")  # never the secret
+            out["key"], out["keys"] = secret, [made, *live]
+        else:
+            self.audit(**who, outcome=200, action="list")
+        return self._inference_list(out, user_id, who)
+
+    def _inference_list(self, out: dict, user_id: str, who: dict) -> dict:
+        """The answer's shape: only each key's id, name and when it was made, newest first."""
+        keys = sorted(out["keys"], key=lambda k: _number(k.get("created_at")), reverse=True)
+        plan = out["plan"] or self._inference_plan(user_id, who)
+        return {"key": out["key"], "revoked": out["revoked"], "plan": plan,
+                "keys": [{"id": k["id"], "name": k.get("name") if isinstance(k.get("name"), str) else "",
+                          "createdAt": _number(k.get("created_at")) or None} for k in keys]}
+
+    def _inference_plan(self, user_id: str, who: dict) -> str:
+        """The plan a new key's claim names: the user's public metadata INFERENCE_PLAN_KEY, if it is a
+        plan name, else DEFAULT_INFERENCE_PLAN. The gateway treats a plan it does not know as its default."""
+        public = self._user(user_id, who).get("public_metadata")
+        plan = public.get(INFERENCE_PLAN_KEY) if isinstance(public, dict) else None
+        return plan if isinstance(plan, str) and INFERENCE_PLAN.fullmatch(plan) else DEFAULT_INFERENCE_PLAN
 
     def _old_key(self, user_id: str, keys: list) -> tuple[str, str, int | None] | None:
         """A key browser login already made this user, as (id, secret, whole days left), so it makes
@@ -2630,14 +2777,46 @@ def _iso(t: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
+def _inference(client_id: str | None) -> dict | None:
+    """The inference key page's settings ({"api", "redirect", "model"}), or None when it is off. Like
+    browser login, a bad value turns it off and says why on stderr; it never stops the server."""
+    api = os.environ.get(INFERENCE_URL_ENV, "").strip()
+    redirect = os.environ.get(INFERENCE_REDIRECT_ENV, "").strip()
+    model = os.environ.get(INFERENCE_MODEL_ENV, "").strip()
+    if not api and not redirect:
+        return None
+    why = None
+    if not api or not redirect:
+        why = f"{INFERENCE_URL_ENV if not api else INFERENCE_REDIRECT_ENV} is not set"
+    elif not client_id:
+        why = f"browser login is off ({CLIENT_ID_ENV} and {FRONTEND_ENV})"
+    elif model and not INFERENCE_MODEL.fullmatch(model):
+        why = f"{INFERENCE_MODEL_ENV} is not a model name"
+    else:
+        try:
+            api = _upstream(INFERENCE_URL_ENV, api)
+            redirect = _upstream(INFERENCE_REDIRECT_ENV, redirect)
+            parts = urllib.parse.urlsplit(redirect)
+            if parts.path.rstrip("/") != "/inference" or parts.query or parts.fragment or "@" in parts.netloc:
+                why = f"{INFERENCE_REDIRECT_ENV} must be this server's /inference page, such as https://xo.example.com/inference"
+            elif urllib.parse.urlsplit(api).query or "@" in urllib.parse.urlsplit(api).netloc:
+                why = f"{INFERENCE_URL_ENV} must be only the API's base URL"
+        except XoError as e:
+            why = str(e)
+    if why:
+        print(f"xo serve: inference keys are off: {why}", file=sys.stderr, flush=True)
+        return None
+    return {"api": api, "redirect": redirect, "model": model or None}
+
+
 def _route_name(path: str) -> str | None:
     """The route a path belongs to, for the status page: never the path itself, which can hold a
     user id. None for the page and its polling, which are not counted."""
     path = urllib.parse.urlsplit(path).path.rstrip("/") or "/"
-    if path in ("/", "/status"):
+    if path in ("/", "/status", "/inference"):
         return None
     if path in ("/healthz", "/login", "/login/browser", "/login/hub", "/me", "/me/projects", "/me/projects/connect", "/me/spaces", "/me/spaces/connect",
-                "/config", "/me/share", "/me/shared", "/me/shared/accept", "/me/shared/reject", "/me/hub"):
+                "/config", "/inference/config", "/inference/keys", "/me/share", "/me/shared", "/me/shared/accept", "/me/shared/reject", "/me/hub"):
         return path
     if path.startswith("/me/spaces/") and path.endswith("/projects") and path.count("/") == 4:
         return "/me/spaces/{name}/projects"
@@ -2675,9 +2854,24 @@ def is_page(method: str, path: str) -> bool:
     return method in ("GET", "HEAD") and urllib.parse.urlsplit(path).path == "/"
 
 
-PAGE_HEADERS = [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store"),
-                ("Content-Security-Policy", status_page.CSP), ("X-Content-Type-Options", "nosniff"),
-                ("Referrer-Policy", "no-referrer")]
+def _page_headers(csp: str) -> list[tuple[str, str]]:
+    return [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store"),
+            ("Content-Security-Policy", csp), ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer")]
+
+
+PAGE_HEADERS = _page_headers(status_page.CSP)
+INFERENCE_PAGE_HEADERS = _page_headers(inference_page.CSP)
+
+
+def page_for(method: str, path: str) -> tuple[bytes, list[tuple[str, str]]] | None:
+    """The HTML page this request is for, with its headers, or None for the JSON API. The pages are
+    static: the inference page asks /inference/config whether it is on."""
+    if is_page(method, path):
+        return status_page.PAGE, PAGE_HEADERS
+    if method in ("GET", "HEAD") and urllib.parse.urlsplit(path).path.rstrip("/") == "/inference":
+        return inference_page.PAGE, INFERENCE_PAGE_HEADERS
+    return None
 
 
 class _Server(ThreadingHTTPServer):
@@ -2725,9 +2919,10 @@ def wsgi_app(make_app=None):
     lock = threading.Lock()
 
     def application(environ, start_response):
-        if is_page(environ.get("REQUEST_METHOD", "GET"), environ.get("PATH_INFO") or "/"):
-            start_response("200 OK", [*PAGE_HEADERS, ("Content-Length", str(len(status_page.PAGE)))])
-            return [] if environ.get("REQUEST_METHOD") == "HEAD" else [status_page.PAGE]
+        page = page_for(environ.get("REQUEST_METHOD", "GET"), environ.get("PATH_INFO") or "/")
+        if page:
+            start_response("200 OK", [*page[1], ("Content-Length", str(len(page[0])))])
+            return [] if environ.get("REQUEST_METHOD") == "HEAD" else [page[0]]
         if is_config(environ.get("REQUEST_METHOD", "GET"), environ.get("PATH_INFO") or "/"):
             # Served before the app is built, so a server missing its Clerk secret still lists them.
             reply = _wsgi_reply(start_response, 200, {"success": True, "data": services_list()})
@@ -2794,13 +2989,14 @@ def make_server(app: App, host: str, port: int) -> ThreadingHTTPServer:
             super().finish()
 
         def _serve(self) -> None:
-            if is_page(self.command, self.path):
+            page = page_for(self.command, self.path)
+            if page:
                 self.send_response(200)
-                for name, value in [*PAGE_HEADERS, ("Content-Length", str(len(status_page.PAGE)))]:
+                for name, value in [*page[1], ("Content-Length", str(len(page[0])))]:
                     self.send_header(name, value)
                 self.end_headers()
                 if self.command != "HEAD":
-                    self.wfile.write(status_page.PAGE)
+                    self.wfile.write(page[0])
                 return
             length = self.headers.get("Content-Length")
             body = None
